@@ -285,7 +285,7 @@ namespace
 			return;
 		}
 
-		if (cfg.effectiveType != BackdropType::None && cfg.cornerRadius > 0 && width > 0 && height > 0)
+		if (cfg.clipMode == ClipMode::Region && cfg.effectiveType != BackdropType::None && cfg.cornerRadius > 0 && width > 0 && height > 0)
 		{
 			UINT dpi = GetWindowDpiSafe(hwnd);
 			double scale = cfg.dpiScale ? (static_cast<double>(dpi) / 96.0) : 1.0;
@@ -480,6 +480,7 @@ namespace
 			|| snapshot.appliedConfig.cornerPreference != cfg.cornerPreference
 			|| snapshot.appliedConfig.cornerExplicit != cfg.cornerExplicit
 			|| snapshot.appliedConfig.cornerRadius != cfg.cornerRadius
+			|| snapshot.appliedConfig.clipMode != cfg.clipMode
 			|| snapshot.appliedConfig.dpiScale != cfg.dpiScale
 			|| snapshot.appliedConfig.borderColor != cfg.borderColor
 			|| snapshot.appliedConfig.borderColorExplicit != cfg.borderColorExplicit
@@ -612,13 +613,15 @@ namespace
 			SetWcaAccent(hwnd, wcaState, cfg.borderFlags, cfg.accentColorAbgr);
 		}
 
-		// Windows 11 corner hygiene: suppress DWM 8px curve when custom HRGN is active
+		// Windows 11 corner hygiene: suppress DWM 8px curve only when custom HRGN is active
 		if (IsBuildAtLeast(22000))
 		{
 			CornerPreference targetCorner = cfg.cornerPreference;
 			if (cfg.cornerRadius > 0 && !cfg.cornerExplicit)
 			{
-				targetCorner = CornerPreference::None; // DWMWCP_DONOTROUND prevents double curve
+				targetCorner = (cfg.clipMode == ClipMode::Region)
+					? CornerPreference::None   // DWMWCP_DONOTROUND prevents double curve with HRGN
+					: CornerPreference::Round; // Smooth DWM rounding when GDI HRGN is off
 			}
 
 			if (targetCorner != CornerPreference::Default || snapshot.modifiedDwmCorner)
@@ -1019,6 +1022,16 @@ namespace
 
 		cfg.cornerRadius = std::max(0, ReadIntAlias(rm, L"CornerRadius", L"BackdropCornerRadius", 32));
 		cfg.dpiScale = (RmReadInt(rm, L"DpiScale", 1) != 0);
+
+		std::wstring clipStr = Trim(RmReadString(rm, L"ClipMode", L"None"));
+		if (EqualsIgnoreCase(clipStr, L"REGION") || EqualsIgnoreCase(clipStr, L"RGN") || EqualsIgnoreCase(clipStr, L"CUSTOM"))
+		{
+			cfg.clipMode = ClipMode::Region;
+		}
+		else
+		{
+			cfg.clipMode = ClipMode::None;
+		}
 
 		// 6. Win11 BorderColor (Default | None | R,G,B | RRGGBB)
 		std::wstring borderColorStr = ReadStringAlias(rm, L"BorderColor", L"BackdropBorderColor", L"");

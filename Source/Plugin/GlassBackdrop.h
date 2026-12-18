@@ -41,6 +41,12 @@ namespace GlassBackdrop
 		BorderAll    = (BorderLeft | BorderTop | BorderRight | BorderBottom)
 	};
 
+	enum class ClipMode : int
+	{
+		None = 0,   // Safe default: no GDI SetWindowRgn (rely on DWM corner preference)
+		Region = 1  // Explicit opt-in: GDI CreateRoundRectRgn clipping for custom radii
+	};
+
 	struct BackdropConfig
 	{
 		BackdropType requestedType = BackdropType::Blur;
@@ -54,6 +60,7 @@ namespace GlassBackdrop
 		uint32_t borderColor = 0xFFFFFFFF;     // DWMWA_COLOR_DEFAULT (0xFFFFFFFF) or DWMWA_COLOR_NONE (0xFFFFFFFE) or 0x00BBGGRR
 		bool borderColorExplicit = false;
 		int darkMode = -1;                     // -1 = untouched, 0 = light, 1 = dark
+		ClipMode clipMode = ClipMode::None;
 		bool enabled = true;
 		bool debugLog = false;
 	};
