@@ -60,7 +60,12 @@ namespace
 	constexpr int kDwmsbtTransientWindow = 3;  // System Acrylic
 	constexpr int kDwmsbtTabbedWindow = 4;     // MicaAlt
 
-	constexpr UINT_PTR kSubclassId = 0x474C4153u; // 'GLAS'
+	constexpr UINT_PTR kSubclassId = 0x474C4153u;    // 'GLAS'
+	constexpr UINT_PTR kSettleTimerId = 0x474C4154u; // 'GLAT' (high unique ID to avoid Rainmeter timer collisions)
+	constexpr UINT kSettleIntervalMs = 40u;
+	constexpr int kSettleStableTicks = 3;
+	constexpr ULONGLONG kSettleMaxDurationMs = 1500ull;
+	constexpr ULONGLONG kDebugLogRateLimitMs = 250ull;
 
 	using PfnSetWindowCompositionAttribute = BOOL(WINAPI*)(HWND, WINDOWCOMPOSITIONATTRIBDATA*);
 	using PfnDwmSetWindowAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
@@ -270,13 +275,95 @@ namespace
 		bool modifiedDwmBackdrop = false;
 		bool modifiedDwmDarkMode = false;
 		bool subclassInstalled = false;
+		bool settleTimerActive = false;
+		int settleStableCount = 0;
+		ULONGLONG settleStartTick = 0;
+		ULONGLONG lastDebugLogTick = 0;
 		int lastWidth = -1;
 		int lastHeight = -1;
+		int rgnW = -1;
+		int rgnH = -1;
+		int rgnRadiusPx = -1;
+		int rgnInset = -1;
 		UINT lastDpi = 96;
 	};
 
 	std::mutex g_windowMutex;
 	std::unordered_map<HWND, WindowState> g_windowStates;
+
+	bool ConfigEquals(const BackdropConfig& a, const BackdropConfig& b)
+	{
+		return a.requestedType == b.requestedType
+			&& a.effectiveType == b.effectiveType
+			&& a.borderFlags == b.borderFlags
+			&& a.accentColorAbgr == b.accentColorAbgr
+			&& a.cornerPreference == b.cornerPreference
+			&& a.cornerExplicit == b.cornerExplicit
+			&& a.cornerRadius == b.cornerRadius
+			&& a.regionInset == b.regionInset
+			&& a.clipMode == b.clipMode
+			&& a.dpiScale == b.dpiScale
+			&& a.borderColor == b.borderColor
+			&& a.borderColorExplicit == b.borderColorExplicit
+			&& a.darkMode == b.darkMode
+			&& a.enabled == b.enabled;
+	}
+
+	bool ShouldLogDebug(HWND hwnd, const BackdropConfig& cfg, bool bypassRateLimit = false)
+	{
+		if (!cfg.debugLog)
+		{
+			return false;
+		}
+		if (bypassRateLimit)
+		{
+			return true;
+		}
+		ULONGLONG now = GetTickCount64();
+		std::lock_guard<std::mutex> lock(g_windowMutex);
+		auto it = g_windowStates.find(hwnd);
+		if (it == g_windowStates.end())
+		{
+			return true;
+		}
+		if ((now - it->second.lastDebugLogTick) < kDebugLogRateLimitMs)
+		{
+			return false;
+		}
+		it->second.lastDebugLogTick = now;
+		return true;
+	}
+
+	void LogDebugMsg(Measure* owner, HWND hwnd, const BackdropConfig& cfg, const wchar_t* tag,
+		const wchar_t* reason, int w, int h, UINT dpi, const wchar_t* extra = L"", bool bypassRateLimit = false)
+	{
+		if (!owner || !owner->rm || !ShouldLogDebug(hwnd, cfg, bypassRateLimit))
+		{
+			return;
+		}
+		DetectOsVersion();
+		RmLogF(owner->rm, LOG_NOTICE,
+			L"GlassBackdrop [%s] reason=%s HWND=0x%p build=%lu dpi=%u size=%dx%d %s",
+			tag, reason ? reason : L"?", hwnd, g_osBuild, dpi, w, h, extra ? extra : L"");
+	}
+
+	void CheckExpectedSize(Measure* owner, HWND hwnd, const BackdropConfig& cfg, int width, int height)
+	{
+		if (!owner || !owner->rm || owner->warnedExpectedSize)
+		{
+			return;
+		}
+		if (cfg.expectedWidth > 0 && cfg.expectedHeight > 0 && width > 0 && height > 0)
+		{
+			if (width != cfg.expectedWidth || height != cfg.expectedHeight)
+			{
+				RmLogF(owner->rm, LOG_WARNING,
+					L"GlassBackdrop: ExpectedSize mismatch HWND=0x%p expected=%dx%d actual=%dx%d (DynamicWindowSize meter overflow?)",
+					hwnd, cfg.expectedWidth, cfg.expectedHeight, width, height);
+				owner->warnedExpectedSize = true;
+			}
+		}
+	}
 
 	bool ShouldUseCustomRgn(const BackdropConfig& cfg)
 	{
@@ -295,7 +382,53 @@ namespace
 		return false;
 	}
 
-	void ApplyWindowCornerRgn(HWND hwnd, int width, int height, const BackdropConfig& cfg, bool& hasCustomRgn)
+	void ComputeRgnGeometry(HWND hwnd, int width, int height, const BackdropConfig& cfg,
+		int& outScaledRadius, int& outInset)
+	{
+		UINT dpi = GetWindowDpiSafe(hwnd);
+		double scale = cfg.dpiScale ? (static_cast<double>(dpi) / 96.0) : 1.0;
+		int scaledRadius = static_cast<int>(std::lround(static_cast<double>(cfg.cornerRadius) * scale));
+		int maxRadius = std::min(width, height) / 2;
+		scaledRadius = std::clamp(scaledRadius, 0, maxRadius);
+
+		int inset = 0;
+		if (cfg.regionInset >= 0)
+		{
+			inset = cfg.regionInset;
+		}
+		else if (width > 2 && height > 2 && scaledRadius > 1)
+		{
+			// Auto 1px inset keeps 1-bit GDI edge tucked behind Meter=Shape's AA stroke
+			inset = 1;
+		}
+		inset = std::clamp(inset, 0, std::max(0, maxRadius - 1));
+		outScaledRadius = scaledRadius;
+		outInset = inset;
+	}
+
+	bool ActualWindowRgnMatches(HWND hwnd, int width, int height, int inset, bool expectRgn, int& outType, RECT& outBox)
+	{
+		outType = 0;
+		outBox = RECT{};
+		if (!hwnd || !IsWindow(hwnd))
+		{
+			return !expectRgn;
+		}
+		outType = GetWindowRgnBox(hwnd, &outBox);
+		if (!expectRgn)
+		{
+			return (outType == ERROR || outType == NULLREGION || outType == 0);
+		}
+		if (outType != COMPLEXREGION && outType != SIMPLEREGION)
+		{
+			return false;
+		}
+		return (outBox.left == inset && outBox.top == inset
+			&& outBox.right == (width - inset) && outBox.bottom == (height - inset));
+	}
+
+	void ApplyWindowCornerRgn(HWND hwnd, Measure* owner, int width, int height, const BackdropConfig& cfg,
+		const wchar_t* reason, bool& hasCustomRgn, int& rgnW, int& rgnH, int& rgnRadiusPx, int& rgnInset)
 	{
 		if (!hwnd || !IsWindow(hwnd))
 		{
@@ -304,25 +437,40 @@ namespace
 
 		if (ShouldUseCustomRgn(cfg) && width > 0 && height > 0)
 		{
-			UINT dpi = GetWindowDpiSafe(hwnd);
-			double scale = cfg.dpiScale ? (static_cast<double>(dpi) / 96.0) : 1.0;
-			int scaledRadius = static_cast<int>(std::lround(static_cast<double>(cfg.cornerRadius) * scale));
-			int maxRadius = std::min(width, height) / 2;
-			scaledRadius = std::clamp(scaledRadius, 0, maxRadius);
+			int scaledRadius = 0;
+			int inset = 0;
+			ComputeRgnGeometry(hwnd, width, height, cfg, scaledRadius, inset);
 
 			if (scaledRadius > 0)
 			{
+				int rgnRadius = std::max(1, scaledRadius - inset);
 				// +1 on right/bottom compensates for GDI CreateRoundRectRgn exclusive edge quirk
-				HRGN rgn = CreateRoundRectRgn(0, 0, width + 1, height + 1, scaledRadius * 2, scaledRadius * 2);
+				HRGN rgn = CreateRoundRectRgn(inset, inset, width + 1 - inset, height + 1 - inset,
+					rgnRadius * 2, rgnRadius * 2);
 				if (rgn)
 				{
-					if (SetWindowRgn(hwnd, rgn, TRUE) == 0)
+					int setRes = SetWindowRgn(hwnd, rgn, TRUE);
+					if (setRes == 0)
 					{
 						DeleteObject(rgn);
 					}
 					else
 					{
 						hasCustomRgn = true;
+						rgnW = width;
+						rgnH = height;
+						rgnRadiusPx = scaledRadius;
+						rgnInset = inset;
+					}
+					RECT box{};
+					int boxType = GetWindowRgnBox(hwnd, &box);
+					if (cfg.debugLog && owner && owner->rm)
+					{
+						wchar_t extra[160]{};
+						swprintf_s(extra, L"r=%d inset=%d setRes=%d boxType=%d box=%ld,%ld,%ld,%ld",
+							scaledRadius, inset, setRes, boxType, box.left, box.top, box.right, box.bottom);
+						LogDebugMsg(owner, hwnd, cfg, L"ApplyRgn", reason, width, height,
+							GetWindowDpiSafe(hwnd), extra, true);
 					}
 					return;
 				}
@@ -331,12 +479,149 @@ namespace
 
 		if (hasCustomRgn)
 		{
-			SetWindowRgn(hwnd, nullptr, TRUE);
+			int setRes = SetWindowRgn(hwnd, nullptr, TRUE);
 			hasCustomRgn = false;
+			rgnW = -1;
+			rgnH = -1;
+			rgnRadiusPx = -1;
+			rgnInset = -1;
+			if (cfg.debugLog && owner && owner->rm)
+			{
+				wchar_t extra[64]{};
+				swprintf_s(extra, L"cleared setRes=%d", setRes);
+				LogDebugMsg(owner, hwnd, cfg, L"ApplyRgn", reason, width, height,
+					GetWindowDpiSafe(hwnd), extra, true);
+			}
 		}
 	}
 
-	void ApplyBackdropToWindow(HWND hwnd, Measure* owner, const BackdropConfig& cfg, bool allowFrameChanged);
+	bool EnsureRegionInSync(HWND hwnd, const wchar_t* reason)
+	{
+		if (!hwnd || !IsWindow(hwnd))
+		{
+			return false;
+		}
+
+		RECT rc{};
+		if (!GetWindowRect(hwnd, &rc))
+		{
+			return false;
+		}
+		const int width = rc.right - rc.left;
+		const int height = rc.bottom - rc.top;
+		const UINT dpi = GetWindowDpiSafe(hwnd);
+
+		Measure* owner = nullptr;
+		BackdropConfig cfg{};
+		bool hasCustomRgn = false;
+		int rgnW = -1, rgnH = -1, rgnRadiusPx = -1, rgnInset = -1;
+		int lastW = -1, lastH = -1;
+
+		{
+			std::lock_guard<std::mutex> lock(g_windowMutex);
+			auto it = g_windowStates.find(hwnd);
+			if (it == g_windowStates.end() || !it->second.hasApplied)
+			{
+				return false;
+			}
+			owner = it->second.owner;
+			cfg = it->second.appliedConfig;
+			hasCustomRgn = it->second.hasCustomRgn;
+			rgnW = it->second.rgnW;
+			rgnH = it->second.rgnH;
+			rgnRadiusPx = it->second.rgnRadiusPx;
+			rgnInset = it->second.rgnInset;
+			lastW = it->second.lastWidth;
+			lastH = it->second.lastHeight;
+		}
+
+		if (cfg.effectiveType == BackdropType::None)
+		{
+			return false;
+		}
+
+		CheckExpectedSize(owner, hwnd, cfg, width, height);
+
+		const bool expectRgn = ShouldUseCustomRgn(cfg) && width > 0 && height > 0;
+		int targetRadius = 0;
+		int targetInset = 0;
+		if (expectRgn)
+		{
+			ComputeRgnGeometry(hwnd, width, height, cfg, targetRadius, targetInset);
+		}
+
+		int boxType = 0;
+		RECT box{};
+		const bool actualMatches = ActualWindowRgnMatches(hwnd, width, height, targetInset, expectRgn, boxType, box);
+		const bool cacheMatches = (lastW == width && lastH == height)
+			&& (!expectRgn || (hasCustomRgn && rgnW == width && rgnH == height
+				&& rgnRadiusPx == targetRadius && rgnInset == targetInset))
+			&& (expectRgn || !hasCustomRgn);
+
+		if (actualMatches && cacheMatches)
+		{
+			return false;
+		}
+
+		wchar_t extra[128]{};
+		swprintf_s(extra, L"desync actualOk=%d cacheOk=%d prev=%dx%d boxType=%d",
+			actualMatches ? 1 : 0, cacheMatches ? 1 : 0, lastW, lastH, boxType);
+		LogDebugMsg(owner, hwnd, cfg, L"Sync", reason, width, height, dpi, extra);
+
+		// Re-apply region and WCA accent without SWP_FRAMECHANGED to prevent recursion
+		ApplyWindowCornerRgn(hwnd, owner, width, height, cfg, reason,
+			hasCustomRgn, rgnW, rgnH, rgnRadiusPx, rgnInset);
+
+		if (cfg.effectiveType == BackdropType::Blur)
+		{
+			SetWcaAccent(hwnd, AccentState::BlurBehind, cfg.borderFlags, cfg.accentColorAbgr);
+		}
+
+		std::lock_guard<std::mutex> lock(g_windowMutex);
+		auto it = g_windowStates.find(hwnd);
+		if (it != g_windowStates.end() && it->second.owner == owner)
+		{
+			it->second.hasCustomRgn = hasCustomRgn;
+			it->second.rgnW = rgnW;
+			it->second.rgnH = rgnH;
+			it->second.rgnRadiusPx = rgnRadiusPx;
+			it->second.rgnInset = rgnInset;
+			it->second.lastWidth = width;
+			it->second.lastHeight = height;
+			it->second.lastDpi = dpi;
+		}
+		return true;
+	}
+
+	void StartSettleTimer(HWND hwnd, WindowState& state)
+	{
+		if (!hwnd || !IsWindow(hwnd))
+		{
+			return;
+		}
+		if (SetTimer(hwnd, kSettleTimerId, kSettleIntervalMs, nullptr) != 0)
+		{
+			state.settleTimerActive = true;
+			state.settleStableCount = 0;
+			state.settleStartTick = GetTickCount64();
+		}
+	}
+
+	void StopSettleTimer(HWND hwnd, WindowState& state)
+	{
+		if (state.settleTimerActive)
+		{
+			if (hwnd && IsWindow(hwnd))
+			{
+				KillTimer(hwnd, kSettleTimerId);
+			}
+			state.settleTimerActive = false;
+			state.settleStableCount = 0;
+		}
+	}
+
+	void ApplyBackdropToWindow(HWND hwnd, Measure* owner, const BackdropConfig& cfg,
+		bool allowFrameChanged, const wchar_t* reason);
 
 	LRESULT CALLBACK WindowSubclassProc(
 		HWND hwnd,
@@ -351,50 +636,36 @@ namespace
 		case WM_WINDOWPOSCHANGED:
 		{
 			const auto* wp = reinterpret_cast<const WINDOWPOS*>(lParam);
-			if (wp && !(wp->flags & SWP_NOSIZE))
+			if (wp)
 			{
 				Measure* owner = nullptr;
 				BackdropConfig cfg{};
-				bool shouldUpdate = false;
-				bool hasCustomRgn = false;
-
 				{
 					std::lock_guard<std::mutex> lock(g_windowMutex);
 					auto it = g_windowStates.find(hwnd);
-					if (it != g_windowStates.end()
-						&& it->second.hasApplied
-						&& it->second.appliedConfig.effectiveType != BackdropType::None)
+					if (it != g_windowStates.end() && it->second.hasApplied)
 					{
-						if (wp->cx != it->second.lastWidth || wp->cy != it->second.lastHeight)
-						{
-							it->second.lastWidth = wp->cx;
-							it->second.lastHeight = wp->cy;
-							owner = it->second.owner;
-							cfg = it->second.appliedConfig;
-							hasCustomRgn = it->second.hasCustomRgn;
-							shouldUpdate = true;
-						}
+						owner = it->second.owner;
+						cfg = it->second.appliedConfig;
 					}
 				}
-
-				if (shouldUpdate && owner)
+				if (owner && cfg.debugLog && !(wp->flags & SWP_NOSIZE))
 				{
-					// Update HRGN and re-assert backdrop without SWP_FRAMECHANGED to avoid recursive loops
-					ApplyWindowCornerRgn(hwnd, wp->cx, wp->cy, cfg, hasCustomRgn);
-					{
-						std::lock_guard<std::mutex> lock(g_windowMutex);
-						auto it = g_windowStates.find(hwnd);
-						if (it != g_windowStates.end())
-						{
-							it->second.hasCustomRgn = hasCustomRgn;
-						}
-					}
-					if (cfg.effectiveType == BackdropType::Blur)
-					{
-						SetWcaAccent(hwnd, AccentState::BlurBehind, cfg.borderFlags, cfg.accentColorAbgr);
-					}
+					wchar_t extra[64]{};
+					swprintf_s(extra, L"flags=0x%X cx=%d cy=%d", wp->flags, wp->cx, wp->cy);
+					LogDebugMsg(owner, hwnd, cfg, L"MSG", L"WM_WINDOWPOSCHANGED", wp->cx, wp->cy,
+						GetWindowDpiSafe(hwnd), extra);
+				}
+				if (!(wp->flags & SWP_NOSIZE))
+				{
+					EnsureRegionInSync(hwnd, L"WM_WINDOWPOSCHANGED");
 				}
 			}
+			break;
+		}
+		case WM_SIZE:
+		{
+			EnsureRegionInSync(hwnd, L"WM_SIZE");
 			break;
 		}
 		case WM_DPICHANGED:
@@ -418,7 +689,46 @@ namespace
 
 			if (shouldUpdate && owner)
 			{
-				ApplyBackdropToWindow(hwnd, owner, cfg, false);
+				wchar_t extra[48]{};
+				swprintf_s(extra, L"newDpi=%u", newDpi);
+				LogDebugMsg(owner, hwnd, cfg, L"MSG", L"WM_DPICHANGED", 0, 0, newDpi, extra, true);
+				ApplyBackdropToWindow(hwnd, owner, cfg, false, L"WM_DPICHANGED");
+			}
+			break;
+		}
+		case WM_DISPLAYCHANGE:
+		case WM_SHOWWINDOW:
+		{
+			if (uMsg == WM_DISPLAYCHANGE || wParam != 0)
+			{
+				EnsureRegionInSync(hwnd, (uMsg == WM_DISPLAYCHANGE) ? L"WM_DISPLAYCHANGE" : L"WM_SHOWWINDOW");
+			}
+			break;
+		}
+		case WM_TIMER:
+		{
+			if (wParam == kSettleTimerId)
+			{
+				bool updated = EnsureRegionInSync(hwnd, L"SettleTimer");
+				std::lock_guard<std::mutex> lock(g_windowMutex);
+				auto it = g_windowStates.find(hwnd);
+				if (it != g_windowStates.end())
+				{
+					if (updated)
+					{
+						it->second.settleStableCount = 0;
+					}
+					else
+					{
+						++it->second.settleStableCount;
+					}
+					ULONGLONG elapsed = GetTickCount64() - it->second.settleStartTick;
+					if (it->second.settleStableCount >= kSettleStableTicks || elapsed >= kSettleMaxDurationMs)
+					{
+						StopSettleTimer(hwnd, it->second);
+					}
+				}
+				return 0;
 			}
 			break;
 		}
@@ -426,7 +736,12 @@ namespace
 		{
 			RemoveWindowSubclass(hwnd, WindowSubclassProc, uIdSubclass);
 			std::lock_guard<std::mutex> lock(g_windowMutex);
-			g_windowStates.erase(hwnd);
+			auto it = g_windowStates.find(hwnd);
+			if (it != g_windowStates.end())
+			{
+				StopSettleTimer(hwnd, it->second);
+				g_windowStates.erase(it);
+			}
 			break;
 		}
 		default:
@@ -459,7 +774,8 @@ namespace
 		}
 	}
 
-	void ApplyBackdropToWindow(HWND hwnd, Measure* owner, const BackdropConfig& cfg, bool allowFrameChanged)
+	void ApplyBackdropToWindow(HWND hwnd, Measure* owner, const BackdropConfig& cfg,
+		bool allowFrameChanged, const wchar_t* reason)
 	{
 		if (!hwnd || !IsWindow(hwnd))
 		{
@@ -472,14 +788,13 @@ namespace
 		const int height = rc.bottom - rc.top;
 		const UINT dpi = GetWindowDpiSafe(hwnd);
 
+		CheckExpectedSize(owner, hwnd, cfg, width, height);
+
 		WindowState snapshot{};
 		{
 			std::lock_guard<std::mutex> lock(g_windowMutex);
 			WindowState& st = g_windowStates[hwnd];
 			st.owner = owner;
-			st.lastWidth = width;
-			st.lastHeight = height;
-			st.lastDpi = dpi;
 			if (cfg.effectiveType != BackdropType::None)
 			{
 				EnsureSubclass(hwnd, st);
@@ -487,18 +802,32 @@ namespace
 			snapshot = st;
 		}
 
-		bool stateChanged = !snapshot.hasApplied
-			|| snapshot.appliedConfig.effectiveType != cfg.effectiveType
-			|| snapshot.appliedConfig.borderFlags != cfg.borderFlags
-			|| snapshot.appliedConfig.accentColorAbgr != cfg.accentColorAbgr
-			|| snapshot.appliedConfig.cornerPreference != cfg.cornerPreference
-			|| snapshot.appliedConfig.cornerExplicit != cfg.cornerExplicit
-			|| snapshot.appliedConfig.cornerRadius != cfg.cornerRadius
-			|| snapshot.appliedConfig.clipMode != cfg.clipMode
-			|| snapshot.appliedConfig.dpiScale != cfg.dpiScale
-			|| snapshot.appliedConfig.borderColor != cfg.borderColor
-			|| snapshot.appliedConfig.borderColorExplicit != cfg.borderColorExplicit
-			|| snapshot.appliedConfig.darkMode != cfg.darkMode;
+		const bool configChanged = !snapshot.hasApplied || !ConfigEquals(snapshot.appliedConfig, cfg);
+		const bool expectRgn = ShouldUseCustomRgn(cfg) && width > 0 && height > 0;
+		int targetRadius = 0;
+		int targetInset = 0;
+		if (expectRgn)
+		{
+			ComputeRgnGeometry(hwnd, width, height, cfg, targetRadius, targetInset);
+		}
+		int curBoxType = 0;
+		RECT curBox{};
+		const bool rgnInSync = (cfg.effectiveType == BackdropType::None)
+			? (!snapshot.hasCustomRgn)
+			: (ActualWindowRgnMatches(hwnd, width, height, targetInset, expectRgn, curBoxType, curBox)
+				&& snapshot.lastWidth == width && snapshot.lastHeight == height
+				&& (!expectRgn || (snapshot.hasCustomRgn && snapshot.rgnW == width
+					&& snapshot.rgnH == height && snapshot.rgnRadiusPx == targetRadius
+					&& snapshot.rgnInset == targetInset)));
+
+		// Idempotent fast-path: skip WCA/DWM/HRGN writes if config and applied region are unchanged
+		if (!configChanged && rgnInSync && snapshot.lastDpi == dpi)
+		{
+			LogDebugMsg(owner, hwnd, cfg, L"Skip", reason, width, height, dpi, L"idempotent=1");
+			return;
+		}
+
+		bool stateChanged = configChanged;
 
 		if (cfg.effectiveType == BackdropType::None)
 		{
@@ -547,9 +876,17 @@ namespace
 				auto it = g_windowStates.find(hwnd);
 				if (it != g_windowStates.end() && it->second.owner == owner)
 				{
+					StopSettleTimer(hwnd, it->second);
 					it->second.appliedConfig = snapshot.appliedConfig;
 					it->second.hasApplied = true;
 					it->second.hasCustomRgn = false;
+					it->second.rgnW = -1;
+					it->second.rgnH = -1;
+					it->second.rgnRadiusPx = -1;
+					it->second.rgnInset = -1;
+					it->second.lastWidth = width;
+					it->second.lastHeight = height;
+					it->second.lastDpi = dpi;
 					it->second.modifiedDwmBackdrop = false;
 					it->second.modifiedDwmCorner = false;
 					it->second.modifiedDwmBorder = false;
@@ -587,7 +924,7 @@ namespace
 		}
 		SetWcaAccent(hwnd, AccentState::BlurBehind, cfg.borderFlags, cfg.accentColorAbgr);
 
-		// Windows 11 corner hygiene: suppress DWM 8px curve & border when custom HRGN is active
+		// Windows 11 corner hygiene: suppress DWM 8px curve & border when custom HRGN is active or radius==0 (F5)
 		if (IsBuildAtLeast(22000))
 		{
 			const bool useRgn = ShouldUseCustomRgn(cfg);
@@ -596,9 +933,10 @@ namespace
 			{
 				targetCorner = CornerPreference::None; // DWMWCP_DONOTROUND prevents double curve & 8px shadow
 			}
-			else if (cfg.cornerRadius > 0 && !cfg.cornerExplicit)
+			else if (!cfg.cornerExplicit)
 			{
-				targetCorner = CornerPreference::Round; // Smooth DWM rounding when GDI HRGN is off (<= 8px)
+				// F5: force DWMWCP_DONOTROUND when CornerRadius==0 so NotRound is truly square
+				targetCorner = (cfg.cornerRadius > 0) ? CornerPreference::Round : CornerPreference::None;
 			}
 
 			if (targetCorner != CornerPreference::Default || snapshot.modifiedDwmCorner)
@@ -622,7 +960,8 @@ namespace
 			}
 		}
 
-		ApplyWindowCornerRgn(hwnd, width, height, cfg, snapshot.hasCustomRgn);
+		ApplyWindowCornerRgn(hwnd, owner, width, height, cfg, reason,
+			snapshot.hasCustomRgn, snapshot.rgnW, snapshot.rgnH, snapshot.rgnRadiusPx, snapshot.rgnInset);
 
 		snapshot.appliedConfig = cfg;
 		snapshot.hasApplied = true;
@@ -635,6 +974,13 @@ namespace
 				it->second.appliedConfig = snapshot.appliedConfig;
 				it->second.hasApplied = true;
 				it->second.hasCustomRgn = snapshot.hasCustomRgn;
+				it->second.rgnW = snapshot.rgnW;
+				it->second.rgnH = snapshot.rgnH;
+				it->second.rgnRadiusPx = snapshot.rgnRadiusPx;
+				it->second.rgnInset = snapshot.rgnInset;
+				it->second.lastWidth = width;
+				it->second.lastHeight = height;
+				it->second.lastDpi = dpi;
 				it->second.modifiedDwmBackdrop = snapshot.modifiedDwmBackdrop;
 				it->second.modifiedDwmCorner = snapshot.modifiedDwmCorner;
 				it->second.modifiedDwmBorder = snapshot.modifiedDwmBorder;
@@ -979,7 +1325,20 @@ namespace
 		}
 
 		cfg.cornerRadius = std::max(0, ReadIntAlias(rm, L"CornerRadius", L"BackdropCornerRadius", 32));
+		cfg.regionInset = RmReadInt(rm, L"RegionInset", -1);
 		cfg.dpiScale = (RmReadInt(rm, L"DpiScale", 1) != 0);
+
+		std::wstring expectedStr = Trim(RmReadString(rm, L"ExpectedSize", L""));
+		if (!expectedStr.empty())
+		{
+			int ew = 0, eh = 0;
+			if (swscanf_s(expectedStr.c_str(), L"%dx%d", &ew, &eh) == 2
+				|| swscanf_s(expectedStr.c_str(), L"%dX%d", &ew, &eh) == 2)
+			{
+				cfg.expectedWidth = std::max(0, ew);
+				cfg.expectedHeight = std::max(0, eh);
+			}
+		}
 
 		std::wstring clipStr = Trim(RmReadString(rm, L"ClipMode", L"Region"));
 		if (EqualsIgnoreCase(clipStr, L"AUTO"))
@@ -1090,12 +1449,23 @@ EXTERN_C void Reload(void* data, void* rm, double* /*maxValue*/)
 		return;
 	}
 
+	m->rm = rm;
 	m->skin = RmGetSkinWindow(rm);
 	m->config = ReadMeasureConfig(m, rm);
 	m->isActive = (m->config.effectiveType != BackdropType::None);
 	m->statusString = BackdropTypeToString(m->config.effectiveType);
 
-	ApplyBackdropToWindow(m->skin, m, m->config, true);
+	ApplyBackdropToWindow(m->skin, m, m->config, true, L"Reload");
+	if (m->isActive)
+	{
+		EnsureRegionInSync(m->skin, L"ReloadPost");
+		std::lock_guard<std::mutex> lock(g_windowMutex);
+		auto it = g_windowStates.find(m->skin);
+		if (it != g_windowStates.end() && it->second.owner == m)
+		{
+			StartSettleTimer(m->skin, it->second);
+		}
+	}
 
 	if (m->config.debugLog)
 	{
@@ -1104,11 +1474,12 @@ EXTERN_C void Reload(void* data, void* rm, double* /*maxValue*/)
 		{
 			GetWindowRect(m->skin, &rc);
 		}
-		RmLogF(rm, LOG_NOTICE,
-			L"GlassBackdrop [Reload] HWND=0x%p Type=%s CornerRadius=%d ClipMode=%d Rect=%ldx%ld DPI=%u",
-			m->skin, m->statusString.c_str(), m->config.cornerRadius,
-			static_cast<int>(m->config.clipMode),
-			rc.right - rc.left, rc.bottom - rc.top, GetWindowDpiSafe(m->skin));
+		wchar_t extra[128]{};
+		swprintf_s(extra, L"Type=%s CornerRadius=%d ClipMode=%d Inset=%d",
+			m->statusString.c_str(), m->config.cornerRadius,
+			static_cast<int>(m->config.clipMode), m->config.regionInset);
+		LogDebugMsg(m, m->skin, m->config, L"Reload", L"Reload",
+			rc.right - rc.left, rc.bottom - rc.top, GetWindowDpiSafe(m->skin), extra, true);
 	}
 }
 
@@ -1122,27 +1493,7 @@ EXTERN_C double Update(void* data)
 
 	if (m->isActive && m->skin && IsWindow(m->skin))
 	{
-		RECT rc{};
-		if (GetWindowRect(m->skin, &rc))
-		{
-			const int width = rc.right - rc.left;
-			const int height = rc.bottom - rc.top;
-			bool sizeDesynced = false;
-			{
-				std::lock_guard<std::mutex> lock(g_windowMutex);
-				auto it = g_windowStates.find(m->skin);
-				if (it != g_windowStates.end()
-					&& it->second.owner == m
-					&& (it->second.lastWidth != width || it->second.lastHeight != height))
-				{
-					sizeDesynced = true;
-				}
-			}
-			if (sizeDesynced)
-			{
-				ApplyBackdropToWindow(m->skin, m, m->config, false);
-			}
-		}
+		EnsureRegionInSync(m->skin, L"Update");
 	}
 
 	return m->isActive ? 1.0 : 0.0;
@@ -1183,7 +1534,7 @@ EXTERN_C void ExecuteBang(void* data, LPCWSTR args)
 		cfg.effectiveType = ResolveEffectiveType(cfg.requestedType, nullptr, dummyWarn);
 		m->isActive = (cfg.effectiveType != BackdropType::None);
 		m->statusString = BackdropTypeToString(cfg.effectiveType);
-		ApplyBackdropToWindow(m->skin, m, cfg, true);
+		ApplyBackdropToWindow(m->skin, m, cfg, true, L"BangEnable");
 	}
 	else if (EqualsIgnoreCase(cmd, L"DISABLE") || EqualsIgnoreCase(cmd, L"DISABLEBLUR"))
 	{
@@ -1193,7 +1544,7 @@ EXTERN_C void ExecuteBang(void* data, LPCWSTR args)
 		offCfg.borderFlags = BorderNone;
 		m->isActive = false;
 		m->statusString = L"None";
-		ApplyBackdropToWindow(m->skin, m, offCfg, true);
+		ApplyBackdropToWindow(m->skin, m, offCfg, true, L"BangDisable");
 	}
 	else if (EqualsIgnoreCase(cmd, L"TOGGLE") || EqualsIgnoreCase(cmd, L"TOGGLEBLUR"))
 	{
@@ -1213,7 +1564,7 @@ EXTERN_C void ExecuteBang(void* data, LPCWSTR args)
 		{
 			cfg.effectiveType = BackdropType::None;
 		}
-		ApplyBackdropToWindow(m->skin, m, cfg, true);
+		ApplyBackdropToWindow(m->skin, m, cfg, true, L"BangRefresh");
 	}
 }
 
@@ -1232,18 +1583,20 @@ EXTERN_C void Finalize(void* data)
 			{
 				shouldCleanupWindow = true;
 			}
+			m->rm = nullptr;
 		}
 
 		if (shouldCleanupWindow && hwnd && IsWindow(hwnd))
 		{
 			BackdropConfig offCfg{};
 			offCfg.effectiveType = BackdropType::None;
-			ApplyBackdropToWindow(hwnd, m, offCfg, false);
+			ApplyBackdropToWindow(hwnd, m, offCfg, false, L"Finalize");
 
 			std::lock_guard<std::mutex> lock(g_windowMutex);
 			auto it = g_windowStates.find(hwnd);
 			if (it != g_windowStates.end() && it->second.owner == m)
 			{
+				StopSettleTimer(hwnd, it->second);
 				RemoveSubclassIfInstalled(hwnd, it->second);
 				g_windowStates.erase(it);
 			}

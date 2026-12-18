@@ -4,6 +4,13 @@
 
 ---
 
+## What Changed in v2.0.1 (Hardening & Docs Sync)
+
+- **Idempotent `Reload` & Region Sync (`EnsureRegionInSync`):** Tracks `rgnW`, `rgnH`, `rgnRadiusPx`, `rgnInset` verified via `GetWindowRgnBox`; skips WCA/DWM/HRGN writes when unchanged so `UpdateDivider=1` runs without flicker.
+- **Settle Timer & Event Coverage:** Re-syncs on `Reload`, `Update()`, `WM_WINDOWPOSCHANGED`, `WM_SIZE`, `WM_DPICHANGED`, `WM_DISPLAYCHANGE`, `WM_SHOWWINDOW(TRUE)`, and a short 40 ms settle timer (3 stable ticks or 1.5 s max).
+- **F3 Inset & F5 `NotRound` Fix:** Added `RegionInset` (default `-1` = auto `1px` inset inside `Meter=Shape`'s AA stroke) and forced `DWMWCP_DONOTROUND` when `CornerRadius=0`.
+- **Diagnostics:** Added `ExpectedSize=WxH` mismatch warning and rate-limited `DebugLog=1` output (`HWND`, OS build, DPI, size, `reason`, `GetWindowRgnBox`, message flags).
+
 ## What Changed in v2.0.0 (Rebrand & Fixes)
 
 - **Rebranded Identity (`GlassBackdrop`):** Renamed across solution, project, binary (`GlassBackdrop.dll`), resource metadata (`version.h`, `GlassBackdrop.rc`), module definition (`GlassBackdrop.def`), and Rainmeter `Plugin=GlassBackdrop` references.
@@ -19,17 +26,21 @@
 
 | Option | Values | Default | Behavior |
 |---|---|---|---|
-| `Type` | `None` \| `Blur` \| `Acrylic` \| `Mica` \| `MicaAlt` \| `SystemAcrylic` | `Blur` | Selects WCA (`Blur`, `Acrylic`) or Win11 22H2+ DWM backdrop (`Mica`, `MicaAlt`, `SystemAcrylic`) with safe fallback. (`Off`/`Disabled` alias `None`; `Tabbed` aliases `MicaAlt`; `DwmAcrylic` aliases `SystemAcrylic`.) |
+| `Type` | `None` \| `Blur` *(legacy `Acrylic` / `Mica` / `MicaAlt` / `SystemAcrylic` map to `Blur`)* | `Blur` | Uses pure WCA `ACCENT_ENABLE_BLURBEHIND` (state 3) to avoid Acrylic/DWM halos; `Off`/`Disabled` alias `None`. |
 | `Enabled` / `BlurEnabled` | `0` \| `1` | `1` | `0` triggers True Off cleanup. |
-| `Strength` | `0`–`100` | *(unset)* | Percentage opacity for WCA `Acrylic` tint; `0` triggers True Off for all types. |
-| `Opacity` | `0`–`255` | *(unset)* | Raw straight alpha (`0`–`255`); overrides `Strength`. `0` triggers True Off. |
-| `Color` / `Tint` | `R,G,B[,A]` or `[#]RRGGBB[AA]` | `0,0,0` | Straight-alpha tint (`AABBGGRR` internally for WCA). Alpha `0` triggers True Off. |
+| `Strength` | `0`–`100` | *(unset)* | `0` triggers True Off. On Windows 10/11, `ACCENT_ENABLE_BLURBEHIND` ignores `GradientColor` alpha, so `1`–`100` behave identically (on/off). Use theme `BgAlpha` for tint opacity. |
+| `Opacity` | `0`–`255` | *(unset)* | Raw straight alpha (`0` triggers True Off; ignored by `ACCENT_ENABLE_BLURBEHIND` when `> 0`). |
+| `Color` / `Tint` | `R,G,B[,A]` or `[#]RRGGBB[AA]` | `0,0,0` | Straight-alpha tint metadata (`AABBGGRR`). Alpha `0` triggers True Off. |
 | `Border` | `None` \| `All` \| `Top` \| `Left` \| `Right` \| `Bottom` (pipe-joined) | `None` | WCA accent border flags (`0x20`–`0x100`). |
 | `Corner` | `Default` \| `None` \| `Round` \| `RoundSmall` | `Default` | Win11 `DWMWA_WINDOW_CORNER_PREFERENCE` (`None` suppresses Win11's 8px rounding). |
-| `CornerRadius` | Integer px (`>= 0`) | `0` | Clips window/backdrop via rounded `HRGN` synced on resize & DPI change; auto-sets `Corner=None` unless `Corner` is explicitly specified. |
+| `CornerRadius` | Integer px (`>= 0`) | `32` | Logical corner radius for rounded `HRGN` (`0` forces `DWMWCP_DONOTROUND` when `Corner` is unset). |
+| `ClipMode` | `Region` \| `Auto` \| `None` | `Region` | `Region` always applies `CreateRoundRectRgn` when `CornerRadius > 0`; `Auto` uses `DWMWCP_ROUND` for `<= 8px` and `HRGN` for `> 8px`; `None` never calls `SetWindowRgn`. |
+| `RegionInset` | `-1` \| Integer px (`>= 0`) | `-1` | `-1` = auto `1px` inset inside `Meter=Shape`'s AA stroke (`0` disables inset). |
 | `DpiScale` | `0` \| `1` | `1` | Scales `CornerRadius` by `GetDpiForWindow(hwnd) / 96.0`. |
 | `BorderColor` | `Default` \| `None` \| `R,G,B` \| `[#]RRGGBB` | `Default` | Win11 `DWMWA_BORDER_COLOR` (`None` hides the 1px DWM frame border). |
 | `DarkMode` | `-1` \| `0` \| `1` | `-1` | Win10 20H1+/Win11 `DWMWA_USE_IMMERSIVE_DARK_MODE` (`-1` leaves untouched). |
+| `ExpectedSize` | `WxH` (e.g. `424x400`) | *(unset)* | Logs a one-time `LOG_WARNING` if the live window rect differs (e.g. `DynamicWindowSize=1` overflow). |
+| `DebugLog` | `0` \| `1` | `0` | Rate-limited (`250 ms`/HWND) `RmLogF` diagnostics for `Reload`, `ApplyRgn`, `Sync`, and window messages. |
 
 ### Supported Bangs (`!CommandMeasure`)
 - `Enable` / `EnableBlur` — Re-applies the configured backdrop (preserving parsed `CornerRadius`, `BorderColor`, and RGB tint).

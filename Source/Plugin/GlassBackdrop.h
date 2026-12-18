@@ -56,23 +56,28 @@ namespace GlassBackdrop
 		uint32_t accentColorAbgr = 0x01000000; // Straight AABBGGRR for WCA
 		CornerPreference cornerPreference = CornerPreference::Default;
 		bool cornerExplicit = false;
-		int cornerRadius = 32;                 // Logical px (0 = no custom HRGN)
+		int cornerRadius = 32;                 // Logical px (0 = square / DWMWCP_DONOTROUND)
+		int regionInset = -1;                  // -1 = auto (1px inset when HRGN active), >= 0 = explicit px
 		bool dpiScale = true;
 		uint32_t borderColor = 0xFFFFFFFF;     // DWMWA_COLOR_DEFAULT (0xFFFFFFFF) or DWMWA_COLOR_NONE (0xFFFFFFFE) or 0x00BBGGRR
 		bool borderColorExplicit = false;
 		int darkMode = -1;                     // -1 = untouched, 0 = light, 1 = dark
 		ClipMode clipMode = ClipMode::Region;
+		int expectedWidth = 0;                 // Optional ExpectedSize=WxH warning check
+		int expectedHeight = 0;
 		bool enabled = true;
 		bool debugLog = false;
 	};
 
 	struct Measure
 	{
+		void* rm = nullptr;
 		HWND skin = nullptr;
 		BackdropConfig config{};
 		bool isActive = false;
 		bool warnedBuildFallback = false;
 		bool warnedParseError = false;
+		bool warnedExpectedSize = false;
 		std::wstring statusString = L"None";
 	};
 }
