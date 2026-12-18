@@ -312,10 +312,8 @@ namespace
 
 			if (scaledRadius > 0)
 			{
-				// Inset by 1px inside Meter=Shape's anti-aliased stroke so binary GDI HRGN never peeks out
-				int inset = (width > 2 && height > 2 && scaledRadius > 1) ? 1 : 0;
-				int rgnRadius = std::max(1, scaledRadius - inset);
-				HRGN rgn = CreateRoundRectRgn(inset, inset, width + 1 - inset, height + 1 - inset, rgnRadius * 2, rgnRadius * 2);
+				// +1 on right/bottom compensates for GDI CreateRoundRectRgn exclusive edge quirk
+				HRGN rgn = CreateRoundRectRgn(0, 0, width + 1, height + 1, scaledRadius * 2, scaledRadius * 2);
 				if (rgn)
 				{
 					if (SetWindowRgn(hwnd, rgn, TRUE) == 0)
@@ -391,12 +389,9 @@ namespace
 							it->second.hasCustomRgn = hasCustomRgn;
 						}
 					}
-					if (cfg.effectiveType == BackdropType::Blur || cfg.effectiveType == BackdropType::Acrylic)
+					if (cfg.effectiveType == BackdropType::Blur)
 					{
-						AccentState st = (cfg.effectiveType == BackdropType::Acrylic)
-							? AccentState::AcrylicBlurBehind
-							: AccentState::BlurBehind;
-						SetWcaAccent(hwnd, st, cfg.borderFlags, cfg.accentColorAbgr);
+						SetWcaAccent(hwnd, AccentState::BlurBehind, cfg.borderFlags, cfg.accentColorAbgr);
 					}
 				}
 			}
@@ -472,7 +467,7 @@ namespace
 		}
 
 		RECT rc{};
-		GetClientRect(hwnd, &rc);
+		GetWindowRect(hwnd, &rc);
 		const int width = rc.right - rc.left;
 		const int height = rc.bottom - rc.top;
 		const UINT dpi = GetWindowDpiSafe(hwnd);
@@ -570,78 +565,40 @@ namespace
 			return;
 		}
 
-		// Active backdrop path
-		const bool isDwmBackdrop = (cfg.effectiveType == BackdropType::Mica
-			|| cfg.effectiveType == BackdropType::MicaAlt
-			|| cfg.effectiveType == BackdropType::SystemAcrylic);
-
-		if (isDwmBackdrop && IsBuildAtLeast(22621))
+		// Active backdrop path: pure WCA Blur (ACCENT_ENABLE_BLURBEHIND, TranslucentTB-style)
+		if (IsBuildAtLeast(22621) && (snapshot.modifiedDwmBackdrop || !snapshot.hasApplied))
 		{
-			// Clear any previous WCA layer so it never stacks over DWM Mica/Acrylic
+			SetDwmAttributeInt(hwnd, kDwmwaSystemBackdropType, kDwmsbtNone);
+			snapshot.modifiedDwmBackdrop = false;
+		}
+
+		if (cfg.darkMode >= 0 && IsBuildAtLeast(19041))
+		{
+			if (SUCCEEDED(SetDwmAttributeInt(hwnd, kDwmwaUseImmersiveDarkMode, cfg.darkMode ? 1 : 0)))
+			{
+				snapshot.modifiedDwmDarkMode = true;
+			}
+		}
+
+		// Toggle disabled first only when changing between active WCA states
+		if (snapshot.hasApplied && snapshot.appliedConfig.effectiveType != cfg.effectiveType)
+		{
 			SetWcaAccent(hwnd, AccentState::Disabled, 0, 0x00000000u);
-
-			if (cfg.darkMode >= 0)
-			{
-				if (SUCCEEDED(SetDwmAttributeInt(hwnd, kDwmwaUseImmersiveDarkMode, cfg.darkMode ? 1 : 0)))
-				{
-					snapshot.modifiedDwmDarkMode = true;
-				}
-			}
-
-			int dwmType = kDwmsbtMainWindow;
-			if (cfg.effectiveType == BackdropType::MicaAlt)
-			{
-				dwmType = kDwmsbtTabbedWindow;
-			}
-			else if (cfg.effectiveType == BackdropType::SystemAcrylic)
-			{
-				dwmType = kDwmsbtTransientWindow;
-			}
-
-			if (SUCCEEDED(SetDwmAttributeInt(hwnd, kDwmwaSystemBackdropType, dwmType)))
-			{
-				snapshot.modifiedDwmBackdrop = true;
-			}
 		}
-		else
-		{
-			// WCA path (Blur or Acrylic)
-			if (IsBuildAtLeast(22621) && snapshot.modifiedDwmBackdrop)
-			{
-				SetDwmAttributeInt(hwnd, kDwmwaSystemBackdropType, kDwmsbtNone);
-				snapshot.modifiedDwmBackdrop = false;
-			}
+		SetWcaAccent(hwnd, AccentState::BlurBehind, cfg.borderFlags, cfg.accentColorAbgr);
 
-			AccentState wcaState = (cfg.effectiveType == BackdropType::Acrylic)
-				? AccentState::AcrylicBlurBehind
-				: AccentState::BlurBehind;
-
-			if (cfg.darkMode >= 0 && IsBuildAtLeast(19041))
-			{
-				if (SUCCEEDED(SetDwmAttributeInt(hwnd, kDwmwaUseImmersiveDarkMode, cfg.darkMode ? 1 : 0)))
-				{
-					snapshot.modifiedDwmDarkMode = true;
-				}
-			}
-
-			// Toggle disabled first only when changing between active WCA states
-			if (snapshot.hasApplied && snapshot.appliedConfig.effectiveType != cfg.effectiveType)
-			{
-				SetWcaAccent(hwnd, AccentState::Disabled, 0, 0x00000000u);
-			}
-			SetWcaAccent(hwnd, wcaState, cfg.borderFlags, cfg.accentColorAbgr);
-		}
-
-		// Windows 11 corner hygiene: suppress DWM 8px curve only when custom HRGN is active
+		// Windows 11 corner hygiene: suppress DWM 8px curve & border when custom HRGN is active
 		if (IsBuildAtLeast(22000))
 		{
 			const bool useRgn = ShouldUseCustomRgn(cfg);
 			CornerPreference targetCorner = cfg.cornerPreference;
-			if (cfg.cornerRadius > 0 && !cfg.cornerExplicit)
+			if (useRgn)
 			{
-				targetCorner = useRgn
-					? CornerPreference::None   // DWMWCP_DONOTROUND prevents double curve & 8px shadow
-					: CornerPreference::Round; // Smooth DWM rounding when GDI HRGN is off (<= 8px)
+				targetCorner = CornerPreference::None; // DWMWCP_DONOTROUND prevents double curve & 8px shadow
+			}
+			else if (cfg.cornerRadius > 0 && !cfg.cornerExplicit)
+			{
+				targetCorner = CornerPreference::Round; // Smooth DWM rounding when GDI HRGN is off (<= 8px)
 			}
 
 			if (targetCorner != CornerPreference::Default || snapshot.modifiedDwmCorner)
@@ -652,12 +609,15 @@ namespace
 				}
 			}
 
-			if (cfg.borderColorExplicit || snapshot.modifiedDwmBorder)
+			const bool suppressBorder = useRgn && !cfg.borderColorExplicit;
+			if (cfg.borderColorExplicit || suppressBorder || snapshot.modifiedDwmBorder)
 			{
-				DWORD targetBorder = cfg.borderColorExplicit ? cfg.borderColor : kDwmColorDefault;
+				DWORD targetBorder = cfg.borderColorExplicit
+					? cfg.borderColor
+					: (suppressBorder ? kDwmColorNone : kDwmColorDefault);
 				if (SUCCEEDED(SetDwmAttributeDword(hwnd, kDwmwaBorderColor, targetBorder)))
 				{
-					snapshot.modifiedDwmBorder = cfg.borderColorExplicit;
+					snapshot.modifiedDwmBorder = (cfg.borderColorExplicit || suppressBorder);
 				}
 			}
 		}
@@ -884,41 +844,19 @@ namespace
 			return BackdropType::None;
 		}
 
-		switch (requested)
+		// Pure Blur pipeline: map Acrylic/Mica/MicaAlt/SystemAcrylic to ACCENT_ENABLE_BLURBEHIND
+		// so legacy configs never trigger rectangular WCA Acrylic or Win11 DWM backdrop halos.
+		if (requested != BackdropType::Blur)
 		{
-		case BackdropType::Mica:
-		case BackdropType::MicaAlt:
-		case BackdropType::SystemAcrylic:
-			if (!IsBuildAtLeast(22621))
+			if (!warned && rm)
 			{
-				if (!warned)
-				{
-					RmLogF(rm, LOG_WARNING,
-						L"GlassBackdrop: '%s' requires Windows 11 22H2 (build 22621+); falling back.",
-						BackdropTypeToString(requested));
-					warned = true;
-				}
-				return IsBuildAtLeast(17063) ? BackdropType::Acrylic : BackdropType::Blur;
+				RmLogF(rm, LOG_NOTICE,
+					L"GlassBackdrop: '%s' mapped to pure Blur (ACCENT_ENABLE_BLURBEHIND).",
+					BackdropTypeToString(requested));
+				warned = true;
 			}
-			return requested;
-
-		case BackdropType::Acrylic:
-			if (!IsBuildAtLeast(17063))
-			{
-				if (!warned)
-				{
-					RmLogF(rm, LOG_WARNING,
-						L"GlassBackdrop: Acrylic requires Windows 10 build 17063+; falling back to Blur.");
-					warned = true;
-				}
-				return BackdropType::Blur;
-			}
-			return BackdropType::Acrylic;
-
-		case BackdropType::Blur:
-		default:
-			return BackdropType::Blur;
 		}
+		return BackdropType::Blur;
 	}
 
 	// Helper: read primary key, falling back to Backdrop*-prefixed alias if primary is omitted
@@ -1043,10 +981,10 @@ namespace
 		cfg.cornerRadius = std::max(0, ReadIntAlias(rm, L"CornerRadius", L"BackdropCornerRadius", 32));
 		cfg.dpiScale = (RmReadInt(rm, L"DpiScale", 1) != 0);
 
-		std::wstring clipStr = Trim(RmReadString(rm, L"ClipMode", L"Auto"));
-		if (EqualsIgnoreCase(clipStr, L"REGION") || EqualsIgnoreCase(clipStr, L"RGN") || EqualsIgnoreCase(clipStr, L"CUSTOM"))
+		std::wstring clipStr = Trim(RmReadString(rm, L"ClipMode", L"Region"));
+		if (EqualsIgnoreCase(clipStr, L"AUTO"))
 		{
-			cfg.clipMode = ClipMode::Region;
+			cfg.clipMode = ClipMode::Auto;
 		}
 		else if (EqualsIgnoreCase(clipStr, L"NONE") || EqualsIgnoreCase(clipStr, L"OFF") || EqualsIgnoreCase(clipStr, L"DISABLED"))
 		{
@@ -1054,7 +992,7 @@ namespace
 		}
 		else
 		{
-			cfg.clipMode = ClipMode::Auto;
+			cfg.clipMode = ClipMode::Region;
 		}
 
 		// 6. Win11 BorderColor (Default | None | R,G,B | RRGGBB)
@@ -1164,11 +1102,12 @@ EXTERN_C void Reload(void* data, void* rm, double* /*maxValue*/)
 		RECT rc{};
 		if (m->skin && IsWindow(m->skin))
 		{
-			GetClientRect(m->skin, &rc);
+			GetWindowRect(m->skin, &rc);
 		}
 		RmLogF(rm, LOG_NOTICE,
-			L"GlassBackdrop [Reload] HWND=0x%p Type=%s CornerRadius=%d Rect=%ldx%ld DPI=%u",
+			L"GlassBackdrop [Reload] HWND=0x%p Type=%s CornerRadius=%d ClipMode=%d Rect=%ldx%ld DPI=%u",
 			m->skin, m->statusString.c_str(), m->config.cornerRadius,
+			static_cast<int>(m->config.clipMode),
 			rc.right - rc.left, rc.bottom - rc.top, GetWindowDpiSafe(m->skin));
 	}
 }
@@ -1184,7 +1123,7 @@ EXTERN_C double Update(void* data)
 	if (m->isActive && m->skin && IsWindow(m->skin))
 	{
 		RECT rc{};
-		if (GetClientRect(m->skin, &rc))
+		if (GetWindowRect(m->skin, &rc))
 		{
 			const int width = rc.right - rc.left;
 			const int height = rc.bottom - rc.top;
