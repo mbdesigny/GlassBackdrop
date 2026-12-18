@@ -1,0 +1,29 @@
+# Visual Studio / MSVC
+.vs/
+*.user
+*.suo
+*.opensdf
+*.sdf
+*.VC.db
+*.VC.opendb
+
+# Build outputs & intermediates
+Build/
+Intermediate/
+bin/
+obj/
+x64/
+Win32/
+Debug/
+Release/
+*.tlog
+*.ilk
+*.pdb
+*.aps
+*.exp
+*.iobj
+*.ipdb
+*.obj
+*.res
+*.idb
+*.lastbuildstate

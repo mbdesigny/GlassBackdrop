@@ -1,0 +1,121 @@
+name: Build GlassBackdrop DLLs
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: windows-2022
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: x64
+            arch: x64
+            out_arch: x64
+          - platform: Win32
+            arch: x86
+            out_arch: x86
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure MSVC environment (${{ matrix.arch }})
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
+
+      - name: Build GlassBackdrop (Release | ${{ matrix.platform }})
+        shell: cmd
+        run: |
+          msbuild GlassBackdrop.sln /t:Rebuild /p:Configuration=Release /p:Platform=${{ matrix.platform }} /m /v:minimal
+
+      - name: Verify DLL exists and exports Rainmeter entry points
+        shell: pwsh
+        run: |
+          $dll = "Build/GlassBackdrop/Release/${{ matrix.out_arch }}/GlassBackdrop.dll"
+          if (-not (Test-Path $dll)) {
+            throw "Expected output DLL not found at $dll"
+          }
+          $exports = dumpbin /EXPORTS $dll | Out-String
+          Write-Host $exports
+          foreach ($sym in @("Initialize", "Reload", "Update", "GetString", "ExecuteBang", "Finalize")) {
+            if ($exports -notmatch "\b$sym\b") {
+              throw "Missing required Rainmeter export: $sym"
+            }
+          }
+
+      - name: Stage release artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "dist/${{ matrix.out_arch }}" | Out-Null
+          Copy-Item "Build/GlassBackdrop/Release/${{ matrix.out_arch }}/GlassBackdrop.dll" "dist/${{ matrix.out_arch }}/GlassBackdrop.dll"
+          Copy-Item "Build/GlassBackdrop/Release/${{ matrix.out_arch }}/GlassBackdrop.dll" "dist/GlassBackdrop-${{ matrix.out_arch }}.dll"
+
+      - name: Upload build artifact (${{ matrix.out_arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: GlassBackdrop-${{ matrix.out_arch }}
+          path: dist/${{ matrix.out_arch }}/GlassBackdrop.dll
+          if-no-files-found: error
+
+  package:
+    name: Package Release Bundle
+    needs: build
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download x64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: GlassBackdrop-x64
+          path: bundle/x64
+
+      - name: Download x86 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: GlassBackdrop-x86
+          path: bundle/x86
+
+      - name: Assemble distribution archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "bundle/Examples" | Out-Null
+          New-Item -ItemType Directory -Force -Path "release" | Out-Null
+          Copy-Item "Examples/FrostedGlass.inc" "bundle/Examples/FrostedGlass.inc"
+          Copy-Item "README.md" "bundle/README.md"
+          Copy-Item "bundle/x64/GlassBackdrop.dll" "release/GlassBackdrop-x64.dll"
+          Copy-Item "bundle/x86/GlassBackdrop.dll" "release/GlassBackdrop-x86.dll"
+          Compress-Archive -Path "bundle/*" -DestinationPath "GlassBackdrop-Rainmeter5-Win11.zip" -Force
+
+      - name: Upload combined bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GlassBackdrop-Bundle
+          path: GlassBackdrop-Rainmeter5-Win11.zip
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (on version tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            GlassBackdrop-Rainmeter5-Win11.zip
+            release/GlassBackdrop-x64.dll
+            release/GlassBackdrop-x86.dll
+          generate_release_notes: true
