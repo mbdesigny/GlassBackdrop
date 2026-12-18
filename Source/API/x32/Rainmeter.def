@@ -1,0 +1,11 @@
+LIBRARY "Rainmeter"
+EXPORTS
+    LSLog
+    RmExecute@8
+    RmGet@8
+    RmLog@12
+    RmLogF
+    RmPathToAbsolute@8
+    RmReadFormula@16
+    RmReadString@16
+    RmReplaceVariables@8

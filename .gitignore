@@ -27,3 +27,9 @@ Release/
 *.res
 *.idb
 *.lastbuildstate
+
+# Keep Rainmeter SDK import libraries tracked
+!Source/API/
+!Source/API/x32/
+!Source/API/x64/
+!Source/API/**/*.lib
