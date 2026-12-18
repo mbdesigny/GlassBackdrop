@@ -7,7 +7,8 @@
 - **Made `Reload` idempotent:** Added `ConfigEquals` fast-path so unchanged config + synced region skips WCA/DWM/HRGN writes.
 - **Fixed F3 edge inset:** Added `RegionInset` (default `-1` = auto `1px` inset inside `Meter=Shape`'s AA stroke while preserving the GDI `+1` exclusive right/bottom quirk).
 - **Fixed F5 (`NotRound` / `CornerRadius=0`):** Forces `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND` when `CornerRadius=0` and `Corner` is unset.
-- **Added `ExpectedSize=WxH` option:** Logs a one-time `LOG_WARNING` if the live window rect differs from the skin's declared `#Width#x#Height#`.
+- **Added `ExpectedSize=WxH` option:** Logs a one-time `LOG_WARNING` if the live window rect differs from `#Width#x#Height#`, and builds the region from `ExpectedSize` when the live window is within `±2px` of it.
+- **Included `<cstdlib>` and `<cwchar>`** explicitly for `std::abs`, `swprintf_s`, and `swscanf_s` under MSVC v143.
 - **Enhanced `DebugLog`:** Rate-limited (`250 ms` per HWND) logging with `HWND`, OS build, DPI, size, `reason`, `SetWindowRgn` result, `GetWindowRgnBox`, and window-message flags.
 - **Pure `Blur` pipeline documentation:** Confirmed legacy `Acrylic`/`Mica`/`MicaAlt`/`SystemAcrylic` map to `ACCENT_ENABLE_BLURBEHIND` (state 3).
 

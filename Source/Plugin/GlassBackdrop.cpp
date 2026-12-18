@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cwchar>
 #include <cwctype>
 #include <mutex>
 #include <string>
@@ -406,7 +408,23 @@ namespace
 		outInset = inset;
 	}
 
-	bool ActualWindowRgnMatches(HWND hwnd, int width, int height, int inset, bool expectRgn, int& outType, RECT& outBox)
+	void ResolveRegionDimensions(const BackdropConfig& cfg, int width, int height, int& outW, int& outH)
+	{
+		if (cfg.expectedWidth > 0 && cfg.expectedHeight > 0
+			&& std::abs(width - cfg.expectedWidth) <= 2
+			&& std::abs(height - cfg.expectedHeight) <= 2)
+		{
+			outW = cfg.expectedWidth;
+			outH = cfg.expectedHeight;
+		}
+		else
+		{
+			outW = width;
+			outH = height;
+		}
+	}
+
+	bool ActualWindowRgnMatches(HWND hwnd, int rgnW, int rgnH, int inset, bool expectRgn, int& outType, RECT& outBox)
 	{
 		outType = 0;
 		outBox = RECT{};
@@ -424,7 +442,7 @@ namespace
 			return false;
 		}
 		return (outBox.left == inset && outBox.top == inset
-			&& outBox.right == (width - inset) && outBox.bottom == (height - inset));
+			&& outBox.right == (rgnW - inset) && outBox.bottom == (rgnH - inset));
 	}
 
 	void ApplyWindowCornerRgn(HWND hwnd, Measure* owner, int width, int height, const BackdropConfig& cfg,
@@ -435,17 +453,21 @@ namespace
 			return;
 		}
 
-		if (ShouldUseCustomRgn(cfg) && width > 0 && height > 0)
+		int targetW = width;
+		int targetH = height;
+		ResolveRegionDimensions(cfg, width, height, targetW, targetH);
+
+		if (ShouldUseCustomRgn(cfg) && targetW > 0 && targetH > 0)
 		{
 			int scaledRadius = 0;
 			int inset = 0;
-			ComputeRgnGeometry(hwnd, width, height, cfg, scaledRadius, inset);
+			ComputeRgnGeometry(hwnd, targetW, targetH, cfg, scaledRadius, inset);
 
 			if (scaledRadius > 0)
 			{
 				int rgnRadius = std::max(1, scaledRadius - inset);
 				// +1 on right/bottom compensates for GDI CreateRoundRectRgn exclusive edge quirk
-				HRGN rgn = CreateRoundRectRgn(inset, inset, width + 1 - inset, height + 1 - inset,
+				HRGN rgn = CreateRoundRectRgn(inset, inset, targetW + 1 - inset, targetH + 1 - inset,
 					rgnRadius * 2, rgnRadius * 2);
 				if (rgn)
 				{
@@ -457,8 +479,8 @@ namespace
 					else
 					{
 						hasCustomRgn = true;
-						rgnW = width;
-						rgnH = height;
+						rgnW = targetW;
+						rgnH = targetH;
 						rgnRadiusPx = scaledRadius;
 						rgnInset = inset;
 					}
@@ -467,8 +489,8 @@ namespace
 					if (cfg.debugLog && owner && owner->rm)
 					{
 						wchar_t extra[160]{};
-						swprintf_s(extra, L"r=%d inset=%d setRes=%d boxType=%d box=%ld,%ld,%ld,%ld",
-							scaledRadius, inset, setRes, boxType, box.left, box.top, box.right, box.bottom);
+						swprintf_s(extra, L"r=%d inset=%d rgn=%dx%d setRes=%d boxType=%d box=%ld,%ld,%ld,%ld",
+							scaledRadius, inset, targetW, targetH, setRes, boxType, box.left, box.top, box.right, box.bottom);
 						LogDebugMsg(owner, hwnd, cfg, L"ApplyRgn", reason, width, height,
 							GetWindowDpiSafe(hwnd), extra, true);
 					}
@@ -542,19 +564,23 @@ namespace
 
 		CheckExpectedSize(owner, hwnd, cfg, width, height);
 
-		const bool expectRgn = ShouldUseCustomRgn(cfg) && width > 0 && height > 0;
+		int targetW = width;
+		int targetH = height;
+		ResolveRegionDimensions(cfg, width, height, targetW, targetH);
+
+		const bool expectRgn = ShouldUseCustomRgn(cfg) && targetW > 0 && targetH > 0;
 		int targetRadius = 0;
 		int targetInset = 0;
 		if (expectRgn)
 		{
-			ComputeRgnGeometry(hwnd, width, height, cfg, targetRadius, targetInset);
+			ComputeRgnGeometry(hwnd, targetW, targetH, cfg, targetRadius, targetInset);
 		}
 
 		int boxType = 0;
 		RECT box{};
-		const bool actualMatches = ActualWindowRgnMatches(hwnd, width, height, targetInset, expectRgn, boxType, box);
+		const bool actualMatches = ActualWindowRgnMatches(hwnd, targetW, targetH, targetInset, expectRgn, boxType, box);
 		const bool cacheMatches = (lastW == width && lastH == height)
-			&& (!expectRgn || (hasCustomRgn && rgnW == width && rgnH == height
+			&& (!expectRgn || (hasCustomRgn && rgnW == targetW && rgnH == targetH
 				&& rgnRadiusPx == targetRadius && rgnInset == targetInset))
 			&& (expectRgn || !hasCustomRgn);
 
@@ -803,21 +829,24 @@ namespace
 		}
 
 		const bool configChanged = !snapshot.hasApplied || !ConfigEquals(snapshot.appliedConfig, cfg);
-		const bool expectRgn = ShouldUseCustomRgn(cfg) && width > 0 && height > 0;
+		int targetW = width;
+		int targetH = height;
+		ResolveRegionDimensions(cfg, width, height, targetW, targetH);
+		const bool expectRgn = ShouldUseCustomRgn(cfg) && targetW > 0 && targetH > 0;
 		int targetRadius = 0;
 		int targetInset = 0;
 		if (expectRgn)
 		{
-			ComputeRgnGeometry(hwnd, width, height, cfg, targetRadius, targetInset);
+			ComputeRgnGeometry(hwnd, targetW, targetH, cfg, targetRadius, targetInset);
 		}
 		int curBoxType = 0;
 		RECT curBox{};
 		const bool rgnInSync = (cfg.effectiveType == BackdropType::None)
 			? (!snapshot.hasCustomRgn)
-			: (ActualWindowRgnMatches(hwnd, width, height, targetInset, expectRgn, curBoxType, curBox)
+			: (ActualWindowRgnMatches(hwnd, targetW, targetH, targetInset, expectRgn, curBoxType, curBox)
 				&& snapshot.lastWidth == width && snapshot.lastHeight == height
-				&& (!expectRgn || (snapshot.hasCustomRgn && snapshot.rgnW == width
-					&& snapshot.rgnH == height && snapshot.rgnRadiusPx == targetRadius
+				&& (!expectRgn || (snapshot.hasCustomRgn && snapshot.rgnW == targetW
+					&& snapshot.rgnH == targetH && snapshot.rgnRadiusPx == targetRadius
 					&& snapshot.rgnInset == targetInset)));
 
 		// Idempotent fast-path: skip WCA/DWM/HRGN writes if config and applied region are unchanged

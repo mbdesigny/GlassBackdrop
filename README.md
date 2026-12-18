@@ -39,8 +39,12 @@
 | `DpiScale` | `0` \| `1` | `1` | Scales `CornerRadius` by `GetDpiForWindow(hwnd) / 96.0`. |
 | `BorderColor` | `Default` \| `None` \| `R,G,B` \| `[#]RRGGBB` | `Default` | Win11 `DWMWA_BORDER_COLOR` (`None` hides the 1px DWM frame border). |
 | `DarkMode` | `-1` \| `0` \| `1` | `-1` | Win10 20H1+/Win11 `DWMWA_USE_IMMERSIVE_DARK_MODE` (`-1` leaves untouched). |
-| `ExpectedSize` | `WxH` (e.g. `424x400`) | *(unset)* | Logs a one-time `LOG_WARNING` if the live window rect differs (e.g. `DynamicWindowSize=1` overflow). |
+| `ExpectedSize` | `WxH` (e.g. `424x400`) | *(unset)* | Logs a one-time `LOG_WARNING` if the live window rect differs (e.g. `DynamicWindowSize=1` overflow). If the window is within `±2px` of `ExpectedSize`, the region is built from `ExpectedSize`. |
 | `DebugLog` | `0` \| `1` | `0` | Rate-limited (`250 ms`/HWND) `RmLogF` diagnostics for `Reload`, `ApplyRgn`, `Sync`, and window messages. |
+
+### Windows 11 Build 26300 Note (Wallpaper-Based Frosted Cards)
+On Windows 11 Build `26300`, DWM ignores GDI `SetWindowRgn` when compositing `ACCENT_ENABLE_BLURBEHIND` behind `WS_EX_LAYERED` windows, causing a rectangular blur halo behind rounded cards. For crisp rounded corners at any radius (`16px`, `32px`, etc.), `MyGlasseTheme` defaults to `BlurType=Wallpaper` (pre-blurred wallpaper cropped via `@Resources\GlassCard.inc`, running this plugin with `Type=None`).
+- **Trade-offs:** Wallpaper mode blurs the desktop wallpaper only (not other skins behind the card such as `AnimationWidget`), and `@Resources\Wallpaper\blurred.png` must be regenerated via `Settings\MakeBlurredWallpaper.ps1` (or the **Update Wallpaper** button in `Settings.ini`) whenever the desktop wallpaper changes.
 
 ### Supported Bangs (`!CommandMeasure`)
 - `Enable` / `EnableBlur` — Re-applies the configured backdrop (preserving parsed `CornerRadius`, `BorderColor`, and RGB tint).
