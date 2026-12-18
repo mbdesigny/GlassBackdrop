@@ -23,49 +23,18 @@ jobs:
           - platform: x64
             arch: x64
             out_arch: x64
-            api_dir: x64
           - platform: Win32
             arch: x86
             out_arch: x86
-            api_dir: x32
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v4
 
       - name: Configure MSVC environment (${{ matrix.arch }})
-        shell: pwsh
-        run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if (-not $vsPath) {
-            throw "Visual Studio C++ tools not found."
-          }
-          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvarsall.bat"
-          cmd /c "`"$vcvars`" ${{ matrix.arch }} && set" | ForEach-Object {
-            if ($_ -match "^([^=]+)=(.*)$") {
-              $name = $matches[1]
-              $value = $matches[2]
-              if ($name -ieq "PATH") {
-                $value | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-              } else {
-                "$name=$value" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-              }
-            }
-          }
-
-      - name: Ensure Rainmeter import library exists
-        shell: pwsh
-        run: |
-          $lib = "Source/API/${{ matrix.api_dir }}/Rainmeter.lib"
-          $def = "Source/API/${{ matrix.api_dir }}/Rainmeter.def"
-          if (-not (Test-Path $lib)) {
-            Write-Host "Rainmeter.lib not found in checkout; generating $lib from $def..."
-            lib /NOLOGO /MACHINE:${{ matrix.arch }} /DEF:$def /OUT:$lib
-            if ($LASTEXITCODE -ne 0) {
-              throw "Failed to generate $lib"
-            }
-          }
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.arch }}
 
       - name: Build GlassBackdrop (Release | ${{ matrix.platform }})
         shell: cmd
@@ -92,9 +61,10 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path "dist/${{ matrix.out_arch }}" | Out-Null
           Copy-Item "Build/GlassBackdrop/Release/${{ matrix.out_arch }}/GlassBackdrop.dll" "dist/${{ matrix.out_arch }}/GlassBackdrop.dll"
+          Copy-Item "Build/GlassBackdrop/Release/${{ matrix.out_arch }}/GlassBackdrop.dll" "dist/GlassBackdrop-${{ matrix.out_arch }}.dll"
 
       - name: Upload build artifact (${{ matrix.out_arch }})
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v4
         with:
           name: GlassBackdrop-${{ matrix.out_arch }}
           path: dist/${{ matrix.out_arch }}/GlassBackdrop.dll
@@ -108,16 +78,16 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v4
 
       - name: Download x64 artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v4
         with:
           name: GlassBackdrop-x64
           path: bundle/x64
 
       - name: Download x86 artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v4
         with:
           name: GlassBackdrop-x86
           path: bundle/x86
@@ -134,7 +104,7 @@ jobs:
           Compress-Archive -Path "bundle/*" -DestinationPath "GlassBackdrop-Rainmeter5-Win11.zip" -Force
 
       - name: Upload combined bundle artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v4
         with:
           name: GlassBackdrop-Bundle
           path: GlassBackdrop-Rainmeter5-Win11.zip
@@ -142,7 +112,7 @@ jobs:
 
       - name: Publish GitHub Release (on version tag)
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@v2
         with:
           files: |
             GlassBackdrop-Rainmeter5-Win11.zip

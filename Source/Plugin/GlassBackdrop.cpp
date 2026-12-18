@@ -4,9 +4,7 @@
 #include <CommCtrl.h>
 #include <algorithm>
 #include <cmath>
-#include <cstdarg>
 #include <cstdint>
-#include <cstdio>
 #include <cwctype>
 #include <mutex>
 #include <string>
@@ -46,7 +44,7 @@ namespace
 	};
 
 	// -------------------------------------------------------------------------
-	// Windows 10/11 DWM attribute & message constants (SDK-version independent)
+	// Windows 10/11 DWM attribute constants (SDK-version independent)
 	// -------------------------------------------------------------------------
 	constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
 	constexpr DWORD kDwmwaWindowCornerPreference = 33;
@@ -56,15 +54,17 @@ namespace
 	constexpr DWORD kDwmColorDefault = 0xFFFFFFFFu;
 	constexpr DWORD kDwmColorNone = 0xFFFFFFFEu;
 
+	constexpr int kDwmsbtAuto = 0;
 	constexpr int kDwmsbtNone = 1;
 	constexpr int kDwmsbtMainWindow = 2;       // Mica
 	constexpr int kDwmsbtTransientWindow = 3;  // System Acrylic
 	constexpr int kDwmsbtTabbedWindow = 4;     // MicaAlt
 
-	constexpr UINT kMsgDwmCompositionChanged = 0x031Eu; // WM_DWMCOMPOSITIONCHANGED
+	constexpr UINT_PTR kSubclassId = 0x474C4153u; // 'GLAS'
 
 	using PfnSetWindowCompositionAttribute = BOOL(WINAPI*)(HWND, WINDOWCOMPOSITIONATTRIBDATA*);
 	using PfnDwmSetWindowAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+	using PfnDwmFlush = HRESULT(WINAPI*)();
 	using PfnGetDpiForWindow = UINT(WINAPI*)(HWND);
 
 	struct RTL_OSVERSIONINFOEXW_COMPAT
@@ -84,32 +84,6 @@ namespace
 	using PfnRtlGetVersion = LONG(WINAPI*)(RTL_OSVERSIONINFOEXW_COMPAT*);
 
 	// -------------------------------------------------------------------------
-	// Gated diagnostic logger (emits LOG_NOTICE only when DebugLog=1)
-	// -------------------------------------------------------------------------
-	void LogDebug(const Measure* m, const wchar_t* fmt, ...)
-	{
-		if (!m || !m->config.debugLog || !fmt)
-		{
-			return;
-		}
-
-		wchar_t buf[512]{};
-		va_list args;
-		va_start(args, fmt);
-		_vsnwprintf_s(buf, _TRUNCATE, fmt, args);
-		va_end(args);
-
-		if (m->rm)
-		{
-			RmLog(m->rm, LOG_NOTICE, buf);
-		}
-		else
-		{
-			RmLog(LOG_NOTICE, buf);
-		}
-	}
-
-	// -------------------------------------------------------------------------
 	// Thread-safe dynamic API loader & OS build detection
 	// -------------------------------------------------------------------------
 	std::mutex g_apiMutex;
@@ -118,6 +92,7 @@ namespace
 	HMODULE g_dwmapi = nullptr;
 	PfnSetWindowCompositionAttribute g_setWindowCompositionAttribute = nullptr;
 	PfnDwmSetWindowAttribute g_dwmSetWindowAttribute = nullptr;
+	PfnDwmFlush g_dwmFlush = nullptr;
 	PfnGetDpiForWindow g_getDpiForWindow = nullptr;
 
 	ULONG g_osMajor = 0;
@@ -179,6 +154,8 @@ namespace
 			{
 				g_dwmSetWindowAttribute = reinterpret_cast<PfnDwmSetWindowAttribute>(
 					GetProcAddress(g_dwmapi, "DwmSetWindowAttribute"));
+				g_dwmFlush = reinterpret_cast<PfnDwmFlush>(
+					GetProcAddress(g_dwmapi, "DwmFlush"));
 			}
 		}
 		++g_apiRefCount;
@@ -196,6 +173,7 @@ namespace
 			g_setWindowCompositionAttribute = nullptr;
 			g_getDpiForWindow = nullptr;
 			g_dwmSetWindowAttribute = nullptr;
+			g_dwmFlush = nullptr;
 
 			if (g_dwmapi)
 			{
@@ -222,23 +200,6 @@ namespace
 			}
 		}
 		return 96;
-	}
-
-	void GetWindowBoundsSafe(HWND hwnd, int& width, int& height)
-	{
-		width = 0;
-		height = 0;
-		if (!hwnd || !IsWindow(hwnd))
-		{
-			return;
-		}
-
-		RECT wr{};
-		if (GetWindowRect(hwnd, &wr))
-		{
-			width = std::max(0, static_cast<int>(wr.right - wr.left));
-			height = std::max(0, static_cast<int>(wr.bottom - wr.top));
-		}
 	}
 
 	bool SetWcaAccent(HWND hwnd, AccentState state, int flags, uint32_t abgrColor)
@@ -296,7 +257,7 @@ namespace
 	}
 
 	// -------------------------------------------------------------------------
-	// Per-HWND ownership, reentrancy guard, & geometry cache
+	// Per-HWND ownership & geometry cache (prevents Refresh/Finalize races)
 	// -------------------------------------------------------------------------
 	struct WindowState
 	{
@@ -304,12 +265,11 @@ namespace
 		BackdropConfig appliedConfig{};
 		bool hasApplied = false;
 		bool hasCustomRgn = false;
-		int appliedRgnRadius = 0;
 		bool modifiedDwmCorner = false;
 		bool modifiedDwmBorder = false;
 		bool modifiedDwmBackdrop = false;
 		bool modifiedDwmDarkMode = false;
-		bool applying = false;
+		bool subclassInstalled = false;
 		int lastWidth = -1;
 		int lastHeight = -1;
 		UINT lastDpi = 96;
@@ -318,34 +278,7 @@ namespace
 	std::mutex g_windowMutex;
 	std::unordered_map<HWND, WindowState> g_windowStates;
 
-	struct ApplyingGuard
-	{
-		HWND hwnd;
-		bool acquired = false;
-
-		explicit ApplyingGuard(HWND h) : hwnd(h) {}
-		~ApplyingGuard()
-		{
-			if (acquired)
-			{
-				std::lock_guard<std::mutex> lock(g_windowMutex);
-				auto it = g_windowStates.find(hwnd);
-				if (it != g_windowStates.end())
-				{
-					it->second.applying = false;
-				}
-			}
-		}
-	};
-
-	void ApplyWindowCornerRgn(
-		HWND hwnd,
-		int width,
-		int height,
-		const BackdropConfig& cfg,
-		const Measure* logMeasure,
-		bool& hasCustomRgn,
-		int& appliedRgnRadius)
+	void ApplyWindowCornerRgn(HWND hwnd, int width, int height, const BackdropConfig& cfg, bool& hasCustomRgn)
 	{
 		if (!hwnd || !IsWindow(hwnd))
 		{
@@ -362,20 +295,17 @@ namespace
 
 			if (scaledRadius > 0)
 			{
-				// +1 on right/bottom ensures GDI CreateRoundRectRgn covers [0, width-1] x [0, height-1]
+				// +1 on right/bottom compensates for GDI CreateRoundRectRgn exclusive edge quirk
 				HRGN rgn = CreateRoundRectRgn(0, 0, width + 1, height + 1, scaledRadius * 2, scaledRadius * 2);
 				if (rgn)
 				{
 					if (SetWindowRgn(hwnd, rgn, TRUE) == 0)
 					{
 						DeleteObject(rgn);
-						LogDebug(logMeasure, L"GlassBackdrop: SetWindowRgn failed (%dx%d, r=%d).", width, height, scaledRadius);
 					}
 					else
 					{
 						hasCustomRgn = true;
-						appliedRgnRadius = scaledRadius;
-						LogDebug(logMeasure, L"GlassBackdrop: SetWindowRgn applied (%dx%d, dpi=%u, r=%d).", width, height, dpi, scaledRadius);
 					}
 					return;
 				}
@@ -386,12 +316,10 @@ namespace
 		{
 			SetWindowRgn(hwnd, nullptr, TRUE);
 			hasCustomRgn = false;
-			appliedRgnRadius = 0;
-			LogDebug(logMeasure, L"GlassBackdrop: SetWindowRgn cleared.");
 		}
 	}
 
-	void ApplyBackdropToWindow(HWND hwnd, Measure* owner, const BackdropConfig& cfg, bool allowFrameChanged, const wchar_t* reason);
+	void ApplyBackdropToWindow(HWND hwnd, Measure* owner, const BackdropConfig& cfg, bool allowFrameChanged);
 
 	LRESULT CALLBACK WindowSubclassProc(
 		HWND hwnd,
@@ -399,10 +327,8 @@ namespace
 		WPARAM wParam,
 		LPARAM lParam,
 		UINT_PTR uIdSubclass,
-		DWORD_PTR dwRefData)
+		DWORD_PTR /*dwRefData*/)
 	{
-		Measure* selfMeasure = reinterpret_cast<Measure*>(dwRefData);
-
 		switch (uMsg)
 		{
 		case WM_WINDOWPOSCHANGED:
@@ -413,20 +339,22 @@ namespace
 				Measure* owner = nullptr;
 				BackdropConfig cfg{};
 				bool shouldUpdate = false;
+				bool hasCustomRgn = false;
 
 				{
 					std::lock_guard<std::mutex> lock(g_windowMutex);
 					auto it = g_windowStates.find(hwnd);
 					if (it != g_windowStates.end()
-						&& it->second.owner == selfMeasure
-						&& !it->second.applying
 						&& it->second.hasApplied
 						&& it->second.appliedConfig.effectiveType != BackdropType::None)
 					{
 						if (wp->cx != it->second.lastWidth || wp->cy != it->second.lastHeight)
 						{
+							it->second.lastWidth = wp->cx;
+							it->second.lastHeight = wp->cy;
 							owner = it->second.owner;
 							cfg = it->second.appliedConfig;
+							hasCustomRgn = it->second.hasCustomRgn;
 							shouldUpdate = true;
 						}
 					}
@@ -434,44 +362,23 @@ namespace
 
 				if (shouldUpdate && owner)
 				{
-					ApplyBackdropToWindow(hwnd, owner, cfg, true, L"WM_WINDOWPOSCHANGED");
-				}
-			}
-			break;
-		}
-		case WM_SIZE:
-		{
-			if (wParam != SIZE_MINIMIZED)
-			{
-				int width = 0;
-				int height = 0;
-				GetWindowBoundsSafe(hwnd, width, height);
-
-				Measure* owner = nullptr;
-				BackdropConfig cfg{};
-				bool shouldUpdate = false;
-
-				{
-					std::lock_guard<std::mutex> lock(g_windowMutex);
-					auto it = g_windowStates.find(hwnd);
-					if (it != g_windowStates.end()
-						&& it->second.owner == selfMeasure
-						&& !it->second.applying
-						&& it->second.hasApplied
-						&& it->second.appliedConfig.effectiveType != BackdropType::None)
+					// Update HRGN and re-assert backdrop without SWP_FRAMECHANGED to avoid recursive loops
+					ApplyWindowCornerRgn(hwnd, wp->cx, wp->cy, cfg, hasCustomRgn);
 					{
-						if (width != it->second.lastWidth || height != it->second.lastHeight)
+						std::lock_guard<std::mutex> lock(g_windowMutex);
+						auto it = g_windowStates.find(hwnd);
+						if (it != g_windowStates.end())
 						{
-							owner = it->second.owner;
-							cfg = it->second.appliedConfig;
-							shouldUpdate = true;
+							it->second.hasCustomRgn = hasCustomRgn;
 						}
 					}
-				}
-
-				if (shouldUpdate && owner)
-				{
-					ApplyBackdropToWindow(hwnd, owner, cfg, true, L"WM_SIZE");
+					if (cfg.effectiveType == BackdropType::Blur || cfg.effectiveType == BackdropType::Acrylic)
+					{
+						AccentState st = (cfg.effectiveType == BackdropType::Acrylic)
+							? AccentState::AcrylicBlurBehind
+							: AccentState::BlurBehind;
+						SetWcaAccent(hwnd, st, cfg.borderFlags, cfg.accentColorAbgr);
+					}
 				}
 			}
 			break;
@@ -486,10 +393,7 @@ namespace
 			{
 				std::lock_guard<std::mutex> lock(g_windowMutex);
 				auto it = g_windowStates.find(hwnd);
-				if (it != g_windowStates.end()
-					&& it->second.owner == selfMeasure
-					&& !it->second.applying
-					&& it->second.hasApplied)
+				if (it != g_windowStates.end() && it->second.hasApplied)
 				{
 					it->second.lastDpi = (newDpi >= 96) ? newDpi : 96;
 					owner = it->second.owner;
@@ -500,34 +404,7 @@ namespace
 
 			if (shouldUpdate && owner)
 			{
-				ApplyBackdropToWindow(hwnd, owner, cfg, true, L"WM_DPICHANGED");
-			}
-			break;
-		}
-		case kMsgDwmCompositionChanged:
-		{
-			Measure* owner = nullptr;
-			BackdropConfig cfg{};
-			bool shouldUpdate = false;
-
-			{
-				std::lock_guard<std::mutex> lock(g_windowMutex);
-				auto it = g_windowStates.find(hwnd);
-				if (it != g_windowStates.end()
-					&& it->second.owner == selfMeasure
-					&& !it->second.applying
-					&& it->second.hasApplied
-					&& it->second.appliedConfig.effectiveType != BackdropType::None)
-				{
-					owner = it->second.owner;
-					cfg = it->second.appliedConfig;
-					shouldUpdate = true;
-				}
-			}
-
-			if (shouldUpdate && owner)
-			{
-				ApplyBackdropToWindow(hwnd, owner, cfg, true, L"WM_DWMCOMPOSITIONCHANGED");
+				ApplyBackdropToWindow(hwnd, owner, cfg, false);
 			}
 			break;
 		}
@@ -535,11 +412,7 @@ namespace
 		{
 			RemoveWindowSubclass(hwnd, WindowSubclassProc, uIdSubclass);
 			std::lock_guard<std::mutex> lock(g_windowMutex);
-			auto it = g_windowStates.find(hwnd);
-			if (it != g_windowStates.end() && it->second.owner == selfMeasure)
-			{
-				g_windowStates.erase(it);
-			}
+			g_windowStates.erase(hwnd);
 			break;
 		}
 		default:
@@ -549,62 +422,58 @@ namespace
 		return DefSubclassProc(hwnd, uMsg, wParam, lParam);
 	}
 
-	void EnsureMeasureSubclass(HWND hwnd, Measure* owner)
+	void EnsureSubclass(HWND hwnd, WindowState& state)
 	{
-		if (hwnd && owner && IsWindow(hwnd))
+		if (!state.subclassInstalled && hwnd && IsWindow(hwnd))
 		{
-			// Unique subclass ID per Measure* prevents stale Finalize from removing a newer measure's hook
-			SetWindowSubclass(
-				hwnd,
-				WindowSubclassProc,
-				reinterpret_cast<UINT_PTR>(owner),
-				reinterpret_cast<DWORD_PTR>(owner));
+			if (SetWindowSubclass(hwnd, WindowSubclassProc, kSubclassId, 0))
+			{
+				state.subclassInstalled = true;
+			}
 		}
 	}
 
-	void RemoveMeasureSubclass(HWND hwnd, Measure* owner)
+	void RemoveSubclassIfInstalled(HWND hwnd, WindowState& state)
 	{
-		if (hwnd && owner && IsWindow(hwnd))
+		if (state.subclassInstalled)
 		{
-			RemoveWindowSubclass(hwnd, WindowSubclassProc, reinterpret_cast<UINT_PTR>(owner));
+			if (hwnd && IsWindow(hwnd))
+			{
+				RemoveWindowSubclass(hwnd, WindowSubclassProc, kSubclassId);
+			}
+			state.subclassInstalled = false;
 		}
 	}
 
-	void ApplyBackdropToWindow(HWND hwnd, Measure* owner, const BackdropConfig& cfg, bool allowFrameChanged, const wchar_t* reason)
+	void ApplyBackdropToWindow(HWND hwnd, Measure* owner, const BackdropConfig& cfg, bool allowFrameChanged)
 	{
 		if (!hwnd || !IsWindow(hwnd))
 		{
 			return;
 		}
 
-		int width = 0;
-		int height = 0;
-		GetWindowBoundsSafe(hwnd, width, height);
+		RECT rc{};
+		GetClientRect(hwnd, &rc);
+		const int width = rc.right - rc.left;
+		const int height = rc.bottom - rc.top;
 		const UINT dpi = GetWindowDpiSafe(hwnd);
 
-		ApplyingGuard guard(hwnd);
 		WindowState snapshot{};
 		{
 			std::lock_guard<std::mutex> lock(g_windowMutex);
 			WindowState& st = g_windowStates[hwnd];
-			if (st.applying)
-			{
-				return;
-			}
-			st.applying = true;
-			guard.acquired = true;
-
 			st.owner = owner;
-			if (cfg.effectiveType != BackdropType::None && owner)
+			st.lastWidth = width;
+			st.lastHeight = height;
+			st.lastDpi = dpi;
+			if (cfg.effectiveType != BackdropType::None)
 			{
-				EnsureMeasureSubclass(hwnd, owner);
+				EnsureSubclass(hwnd, st);
 			}
 			snapshot = st;
 		}
 
-		const bool sizeChanged = (snapshot.lastWidth != width || snapshot.lastHeight != height);
-		const bool dpiChanged = (snapshot.lastDpi != dpi);
-		const bool stateChanged = !snapshot.hasApplied
+		bool stateChanged = !snapshot.hasApplied
 			|| snapshot.appliedConfig.effectiveType != cfg.effectiveType
 			|| snapshot.appliedConfig.borderFlags != cfg.borderFlags
 			|| snapshot.appliedConfig.accentColorAbgr != cfg.accentColorAbgr
@@ -618,8 +487,6 @@ namespace
 
 		if (cfg.effectiveType == BackdropType::None)
 		{
-			const bool prevCustomRgn = snapshot.hasCustomRgn;
-
 			// 1. Explicitly clear WCA AccentPolicy (zero flags, zero color, zero anim)
 			SetWcaAccent(hwnd, AccentState::Disabled, 0, 0x00000000u);
 
@@ -655,39 +522,35 @@ namespace
 			{
 				SetWindowRgn(hwnd, nullptr, TRUE);
 				snapshot.hasCustomRgn = false;
-				snapshot.appliedRgnRadius = 0;
 			}
+
+			snapshot.appliedConfig = cfg;
+			snapshot.hasApplied = true;
 
 			{
 				std::lock_guard<std::mutex> lock(g_windowMutex);
 				auto it = g_windowStates.find(hwnd);
 				if (it != g_windowStates.end() && it->second.owner == owner)
 				{
-					it->second.appliedConfig = cfg;
+					it->second.appliedConfig = snapshot.appliedConfig;
 					it->second.hasApplied = true;
 					it->second.hasCustomRgn = false;
-					it->second.appliedRgnRadius = 0;
 					it->second.modifiedDwmBackdrop = false;
 					it->second.modifiedDwmCorner = false;
 					it->second.modifiedDwmBorder = false;
 					it->second.modifiedDwmDarkMode = false;
-					it->second.lastWidth = width;
-					it->second.lastHeight = height;
-					it->second.lastDpi = dpi;
 				}
 			}
 
-			if (allowFrameChanged && (stateChanged || prevCustomRgn))
+			if (allowFrameChanged && stateChanged)
 			{
 				SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
 					SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 			}
-
-			LogDebug(owner, L"GlassBackdrop [%s]: Cleared (True Off), size=%dx%d.", reason, width, height);
 			return;
 		}
 
-		// Active backdrop path: apply DWM/WCA, DWM corners/borders, and HRGN atomically
+		// Active backdrop path
 		const bool isDwmBackdrop = (cfg.effectiveType == BackdropType::Mica
 			|| cfg.effectiveType == BackdropType::MicaAlt
 			|| cfg.effectiveType == BackdropType::SystemAcrylic);
@@ -704,11 +567,6 @@ namespace
 					snapshot.modifiedDwmDarkMode = true;
 				}
 			}
-			else if (snapshot.modifiedDwmDarkMode)
-			{
-				SetDwmAttributeInt(hwnd, kDwmwaUseImmersiveDarkMode, 0);
-				snapshot.modifiedDwmDarkMode = false;
-			}
 
 			int dwmType = kDwmsbtMainWindow;
 			if (cfg.effectiveType == BackdropType::MicaAlt)
@@ -720,17 +578,15 @@ namespace
 				dwmType = kDwmsbtTransientWindow;
 			}
 
-			HRESULT hr = SetDwmAttributeInt(hwnd, kDwmwaSystemBackdropType, dwmType);
-			snapshot.modifiedDwmBackdrop = SUCCEEDED(hr);
-			if (FAILED(hr))
+			if (SUCCEEDED(SetDwmAttributeInt(hwnd, kDwmwaSystemBackdropType, dwmType)))
 			{
-				LogDebug(owner, L"GlassBackdrop [%s]: DWMWA_SYSTEMBACKDROP_TYPE(%d) failed hr=0x%08X.", reason, dwmType, hr);
+				snapshot.modifiedDwmBackdrop = true;
 			}
 		}
 		else
 		{
 			// WCA path (Blur or Acrylic)
-			if (IsBuildAtLeast(22621) && (snapshot.modifiedDwmBackdrop || !snapshot.hasApplied))
+			if (IsBuildAtLeast(22621) && snapshot.modifiedDwmBackdrop)
 			{
 				SetDwmAttributeInt(hwnd, kDwmwaSystemBackdropType, kDwmsbtNone);
 				snapshot.modifiedDwmBackdrop = false;
@@ -747,11 +603,6 @@ namespace
 					snapshot.modifiedDwmDarkMode = true;
 				}
 			}
-			else if (snapshot.modifiedDwmDarkMode && IsBuildAtLeast(19041))
-			{
-				SetDwmAttributeInt(hwnd, kDwmwaUseImmersiveDarkMode, 0);
-				snapshot.modifiedDwmDarkMode = false;
-			}
 
 			// Toggle disabled first only when changing between active WCA states
 			if (snapshot.hasApplied && snapshot.appliedConfig.effectiveType != cfg.effectiveType)
@@ -761,77 +612,58 @@ namespace
 			SetWcaAccent(hwnd, wcaState, cfg.borderFlags, cfg.accentColorAbgr);
 		}
 
-		// Windows 11 corner & border coordination (prevents competing outer DWM curve/halo)
+		// Windows 11 corner hygiene: suppress DWM 8px curve when custom HRGN is active
 		if (IsBuildAtLeast(22000))
 		{
 			CornerPreference targetCorner = cfg.cornerPreference;
-			DWORD targetBorder = cfg.borderColorExplicit ? cfg.borderColor : kDwmColorDefault;
-
-			if (cfg.cornerRadius > 0)
+			if (cfg.cornerRadius > 0 && !cfg.cornerExplicit)
 			{
-				// Custom HRGN owns rounding: force DWMWCP_DONOTROUND and suppress DWM 1px border unless explicit
-				targetCorner = CornerPreference::None;
-				if (!cfg.borderColorExplicit)
+				targetCorner = CornerPreference::None; // DWMWCP_DONOTROUND prevents double curve
+			}
+
+			if (targetCorner != CornerPreference::Default || snapshot.modifiedDwmCorner)
+			{
+				if (SUCCEEDED(SetDwmAttributeInt(hwnd, kDwmwaWindowCornerPreference, static_cast<int>(targetCorner))))
 				{
-					targetBorder = kDwmColorNone;
+					snapshot.modifiedDwmCorner = (targetCorner != CornerPreference::Default);
 				}
 			}
 
-			if (targetCorner != CornerPreference::Default || snapshot.modifiedDwmCorner || !snapshot.hasApplied)
+			if (cfg.borderColorExplicit || snapshot.modifiedDwmBorder)
 			{
-				HRESULT hrCorner = SetDwmAttributeInt(hwnd, kDwmwaWindowCornerPreference, static_cast<int>(targetCorner));
-				snapshot.modifiedDwmCorner = SUCCEEDED(hrCorner) && (targetCorner != CornerPreference::Default);
-			}
-
-			if (targetBorder != kDwmColorDefault || snapshot.modifiedDwmBorder || !snapshot.hasApplied)
-			{
-				HRESULT hrBorder = SetDwmAttributeDword(hwnd, kDwmwaBorderColor, targetBorder);
-				snapshot.modifiedDwmBorder = SUCCEEDED(hrBorder) && (targetBorder != kDwmColorDefault);
+				DWORD targetBorder = cfg.borderColorExplicit ? cfg.borderColor : kDwmColorDefault;
+				if (SUCCEEDED(SetDwmAttributeDword(hwnd, kDwmwaBorderColor, targetBorder)))
+				{
+					snapshot.modifiedDwmBorder = cfg.borderColorExplicit;
+				}
 			}
 		}
 
-		const bool prevHasRgn = snapshot.hasCustomRgn;
-		const int prevRgnRadius = snapshot.appliedRgnRadius;
-		ApplyWindowCornerRgn(hwnd, width, height, cfg, owner, snapshot.hasCustomRgn, snapshot.appliedRgnRadius);
+		ApplyWindowCornerRgn(hwnd, width, height, cfg, snapshot.hasCustomRgn);
 
-		const bool rgnChanged = (prevHasRgn != snapshot.hasCustomRgn)
-			|| (snapshot.hasCustomRgn && (sizeChanged || dpiChanged || prevRgnRadius != snapshot.appliedRgnRadius));
+		snapshot.appliedConfig = cfg;
+		snapshot.hasApplied = true;
 
 		{
 			std::lock_guard<std::mutex> lock(g_windowMutex);
 			auto it = g_windowStates.find(hwnd);
 			if (it != g_windowStates.end() && it->second.owner == owner)
 			{
-				it->second.appliedConfig = cfg;
+				it->second.appliedConfig = snapshot.appliedConfig;
 				it->second.hasApplied = true;
 				it->second.hasCustomRgn = snapshot.hasCustomRgn;
-				it->second.appliedRgnRadius = snapshot.appliedRgnRadius;
 				it->second.modifiedDwmBackdrop = snapshot.modifiedDwmBackdrop;
 				it->second.modifiedDwmCorner = snapshot.modifiedDwmCorner;
 				it->second.modifiedDwmBorder = snapshot.modifiedDwmBorder;
 				it->second.modifiedDwmDarkMode = snapshot.modifiedDwmDarkMode;
-				it->second.lastWidth = width;
-				it->second.lastHeight = height;
-				it->second.lastDpi = dpi;
 			}
 		}
 
-		if (allowFrameChanged && (stateChanged || rgnChanged))
+		if (allowFrameChanged && stateChanged)
 		{
 			SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
 				SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
 		}
-
-		LogDebug(owner,
-			L"GlassBackdrop [%s]: Applied type=%d size=%dx%d dpi=%u rgn=%d (r=%d) frameSync=%d.",
-			reason,
-			static_cast<int>(cfg.effectiveType),
-			width,
-			height,
-			dpi,
-			snapshot.hasCustomRgn ? 1 : 0,
-			snapshot.appliedRgnRadius,
-			(allowFrameChanged && (stateChanged || rgnChanged)) ? 1 : 0);
 	}
 
 	// -------------------------------------------------------------------------
@@ -890,6 +722,7 @@ namespace
 			return false;
 		}
 
+		// Comma-separated decimal format: R,G,B or R,G,B,A
 		if (s.find(L',') != std::wstring::npos)
 		{
 			int parts[4] = { 0, 0, 0, -1 };
@@ -933,6 +766,7 @@ namespace
 			return true;
 		}
 
+		// Hex format: optional '#' + 6 or 8 hex digits (RRGGBB or RRGGBBAA)
 		if (s[0] == L'#')
 		{
 			s.erase(0, 1);
@@ -1064,15 +898,37 @@ namespace
 		}
 	}
 
+	// Helper: read primary key, falling back to Backdrop*-prefixed alias if primary is omitted
+	std::wstring ReadStringAlias(void* rm, const wchar_t* primary, const wchar_t* alias, const wchar_t* defVal)
+	{
+		std::wstring val = Trim(RmReadString(rm, primary, L""));
+		if (!val.empty()) return val;
+		val = Trim(RmReadString(rm, alias, L""));
+		if (!val.empty()) return val;
+		return defVal ? defVal : L"";
+	}
+
+	int ReadIntAlias(void* rm, const wchar_t* primary, const wchar_t* alias, int defVal)
+	{
+		std::wstring val = Trim(RmReadString(rm, primary, L""));
+		if (val.empty())
+		{
+			val = Trim(RmReadString(rm, alias, L""));
+		}
+		if (val.empty())
+		{
+			return defVal;
+		}
+		return RmReadInt(rm, primary, RmReadInt(rm, alias, defVal));
+	}
+
 	BackdropConfig ReadMeasureConfig(Measure* m, void* rm)
 	{
 		BackdropConfig cfg{};
-
-		// 0. DebugLog
 		cfg.debugLog = (RmReadInt(rm, L"DebugLog", 0) != 0);
 
-		// 1. Type
-		std::wstring typeStr = Trim(RmReadString(rm, L"Type", L"Blur"));
+		// 1. Type (supports Type or BackdropType)
+		std::wstring typeStr = ReadStringAlias(rm, L"Type", L"BackdropType", L"Blur");
 		if (EqualsIgnoreCase(typeStr, L"NONE") || EqualsIgnoreCase(typeStr, L"OFF") || EqualsIgnoreCase(typeStr, L"DISABLED"))
 		{
 			cfg.requestedType = BackdropType::None;
@@ -1107,35 +963,15 @@ namespace
 			cfg.requestedType = BackdropType::Blur;
 		}
 
-		// 2. Enabled / legacy BlurEnabled
+		// 2. Enable / legacy BlurEnabled
 		const int enabled = RmReadInt(rm, L"Enabled", 1);
 		const int legacyEnabled = RmReadInt(rm, L"BlurEnabled", 1);
 		cfg.enabled = (enabled != 0) && (legacyEnabled != 0);
 
 		// 3. Strength (0-100) / Opacity (0-255) / Color (RGB or RGBA)
-		int strength = RmReadInt(rm, L"Strength", -1);
-		if (strength < -1 || strength > 100)
-		{
-			if (!m->warnedParseError)
-			{
-				RmLogF(rm, LOG_WARNING, L"GlassBackdrop: Strength=%d out of range [0..100]; clamping.", strength);
-				m->warnedParseError = true;
-			}
-			strength = (strength < 0) ? 0 : 100;
-		}
-
-		int opacity = RmReadInt(rm, L"Opacity", -1);
-		if (opacity < -1 || opacity > 255)
-		{
-			if (!m->warnedParseError)
-			{
-				RmLogF(rm, LOG_WARNING, L"GlassBackdrop: Opacity=%d out of range [0..255]; clamping.", opacity);
-				m->warnedParseError = true;
-			}
-			opacity = (opacity < 0) ? 0 : 255;
-		}
-
-		std::wstring colorStr = Trim(RmReadString(rm, L"Color", L""));
+		const int strength = ReadIntAlias(rm, L"Strength", L"BackdropStrength", -1);
+		const int opacity = RmReadInt(rm, L"Opacity", -1);
+		std::wstring colorStr = ReadStringAlias(rm, L"Color", L"BackdropColor", L"");
 		if (colorStr.empty())
 		{
 			colorStr = Trim(RmReadString(rm, L"Tint", L""));
@@ -1175,50 +1011,17 @@ namespace
 			{
 				cfg.cornerPreference = CornerPreference::RoundSmall;
 			}
-			else if (EqualsIgnoreCase(cornerStr, L"DEFAULT"))
-			{
-				cfg.cornerPreference = CornerPreference::Default;
-			}
 			else
 			{
-				if (!m->warnedParseError)
-				{
-					RmLogF(rm, LOG_WARNING, L"GlassBackdrop: Unknown Corner '%s' (expected Default|None|Round|RoundSmall).", cornerStr.c_str());
-					m->warnedParseError = true;
-				}
 				cfg.cornerPreference = CornerPreference::Default;
-				cfg.cornerExplicit = false;
 			}
 		}
 
-		int rawRadius = RmReadInt(rm, L"CornerRadius", 0);
-		if (rawRadius < 0)
-		{
-			if (!m->warnedParseError)
-			{
-				RmLogF(rm, LOG_WARNING, L"GlassBackdrop: CornerRadius=%d cannot be negative; clamping to 0.", rawRadius);
-				m->warnedParseError = true;
-			}
-			rawRadius = 0;
-		}
-		cfg.cornerRadius = rawRadius;
+		cfg.cornerRadius = std::max(0, ReadIntAlias(rm, L"CornerRadius", L"BackdropCornerRadius", 32));
 		cfg.dpiScale = (RmReadInt(rm, L"DpiScale", 1) != 0);
 
-		if (cfg.cornerRadius > 0
-			&& cfg.cornerExplicit
-			&& (cfg.cornerPreference == CornerPreference::Round || cfg.cornerPreference == CornerPreference::RoundSmall))
-		{
-			if (!m->warnedParseError)
-			{
-				RmLogF(rm, LOG_WARNING,
-					L"GlassBackdrop: CornerRadius=%d overrides Corner=%s with DWMWCP_DONOTROUND to prevent double corners.",
-					cfg.cornerRadius, cornerStr.c_str());
-				m->warnedParseError = true;
-			}
-		}
-
 		// 6. Win11 BorderColor (Default | None | R,G,B | RRGGBB)
-		std::wstring borderColorStr = Trim(RmReadString(rm, L"BorderColor", L""));
+		std::wstring borderColorStr = ReadStringAlias(rm, L"BorderColor", L"BackdropBorderColor", L"");
 		if (!borderColorStr.empty())
 		{
 			if (EqualsIgnoreCase(borderColorStr, L"NONE"))
@@ -1242,26 +1045,11 @@ namespace
 						| static_cast<uint32_t>(br);
 					cfg.borderColorExplicit = true;
 				}
-				else if (!m->warnedParseError)
-				{
-					RmLogF(rm, LOG_WARNING, L"GlassBackdrop: Invalid BorderColor '%s' (expected Default|None|R,G,B|RRGGBB).", borderColorStr.c_str());
-					m->warnedParseError = true;
-				}
 			}
 		}
 
 		// 7. Win10/11 Dark Mode hint (-1 = untouched, 0 = light, 1 = dark)
-		int darkMode = RmReadInt(rm, L"DarkMode", -1);
-		if (darkMode < -1 || darkMode > 1)
-		{
-			if (!m->warnedParseError)
-			{
-				RmLogF(rm, LOG_WARNING, L"GlassBackdrop: DarkMode=%d out of range [-1..1]; clamping.", darkMode);
-				m->warnedParseError = true;
-			}
-			darkMode = (darkMode < -1) ? -1 : 1;
-		}
-		cfg.darkMode = darkMode;
+		cfg.darkMode = RmReadInt(rm, L"DarkMode", -1);
 
 		// 8. True Off / Zero State checks (preserve parsed corner/color metadata for Enable bang)
 		bool zeroStrength = (strength == 0) || (opacity == 0) || (hasColor && colorAlpha == 0);
@@ -1315,7 +1103,6 @@ EXTERN_C void Initialize(void** data, void* rm)
 {
 	AcquireApis();
 	auto* m = new Measure();
-	m->rm = rm;
 	m->skin = RmGetSkinWindow(rm);
 	*data = m;
 }
@@ -1328,24 +1115,25 @@ EXTERN_C void Reload(void* data, void* rm, double* /*maxValue*/)
 		return;
 	}
 
-	m->rm = rm;
 	m->skin = RmGetSkinWindow(rm);
 	m->config = ReadMeasureConfig(m, rm);
 	m->isActive = (m->config.effectiveType != BackdropType::None);
 	m->statusString = BackdropTypeToString(m->config.effectiveType);
 
-	DetectOsVersion();
-	LogDebug(m,
-		L"GlassBackdrop [Reload]: OS=%lu.%lu req=%s eff=%s cornerR=%d dpiScale=%d borderColor=0x%08X",
-		g_osMajor,
-		g_osBuild,
-		BackdropTypeToString(m->config.requestedType),
-		m->statusString.c_str(),
-		m->config.cornerRadius,
-		m->config.dpiScale ? 1 : 0,
-		m->config.borderColor);
+	ApplyBackdropToWindow(m->skin, m, m->config, true);
 
-	ApplyBackdropToWindow(m->skin, m, m->config, true, L"Reload");
+	if (m->config.debugLog)
+	{
+		RECT rc{};
+		if (m->skin && IsWindow(m->skin))
+		{
+			GetClientRect(m->skin, &rc);
+		}
+		RmLogF(rm, LOG_NOTICE,
+			L"GlassBackdrop [Reload] HWND=0x%p Type=%s CornerRadius=%d Rect=%ldx%ld DPI=%u",
+			m->skin, m->statusString.c_str(), m->config.cornerRadius,
+			rc.right - rc.left, rc.bottom - rc.top, GetWindowDpiSafe(m->skin));
+	}
 }
 
 EXTERN_C double Update(void* data)
@@ -1358,30 +1146,26 @@ EXTERN_C double Update(void* data)
 
 	if (m->isActive && m->skin && IsWindow(m->skin))
 	{
-		int width = 0;
-		int height = 0;
-		GetWindowBoundsSafe(m->skin, width, height);
-
-		bool sizeDesynced = false;
-		bool needsInitialRgnSync = false;
+		RECT rc{};
+		if (GetClientRect(m->skin, &rc))
 		{
-			std::lock_guard<std::mutex> lock(g_windowMutex);
-			auto it = g_windowStates.find(m->skin);
-			if (it != g_windowStates.end() && it->second.owner == m && !it->second.applying)
+			const int width = rc.right - rc.left;
+			const int height = rc.bottom - rc.top;
+			bool sizeDesynced = false;
 			{
-				if (it->second.lastWidth != width || it->second.lastHeight != height)
+				std::lock_guard<std::mutex> lock(g_windowMutex);
+				auto it = g_windowStates.find(m->skin);
+				if (it != g_windowStates.end()
+					&& it->second.owner == m
+					&& (it->second.lastWidth != width || it->second.lastHeight != height))
 				{
 					sizeDesynced = true;
-					needsInitialRgnSync = (it->second.lastWidth <= 0 || it->second.lastHeight <= 0)
-						&& (width > 0 && height > 0);
 				}
 			}
-		}
-
-		if (sizeDesynced)
-		{
-			// Commit SWP_FRAMECHANGED once when transitioning out of 0x0 initial placeholder bounds
-			ApplyBackdropToWindow(m->skin, m, m->config, needsInitialRgnSync, L"Update");
+			if (sizeDesynced)
+			{
+				ApplyBackdropToWindow(m->skin, m, m->config, false);
+			}
 		}
 	}
 
@@ -1420,10 +1204,10 @@ EXTERN_C void ExecuteBang(void* data, LPCWSTR args)
 			cfg.accentColorAbgr = (cfg.accentColorAbgr & 0x00FFFFFFu) | 0x01000000u;
 		}
 		bool dummyWarn = m->warnedBuildFallback;
-		cfg.effectiveType = ResolveEffectiveType(cfg.requestedType, m->rm, dummyWarn);
+		cfg.effectiveType = ResolveEffectiveType(cfg.requestedType, nullptr, dummyWarn);
 		m->isActive = (cfg.effectiveType != BackdropType::None);
 		m->statusString = BackdropTypeToString(cfg.effectiveType);
-		ApplyBackdropToWindow(m->skin, m, cfg, true, L"Bang:Enable");
+		ApplyBackdropToWindow(m->skin, m, cfg, true);
 	}
 	else if (EqualsIgnoreCase(cmd, L"DISABLE") || EqualsIgnoreCase(cmd, L"DISABLEBLUR"))
 	{
@@ -1433,7 +1217,7 @@ EXTERN_C void ExecuteBang(void* data, LPCWSTR args)
 		offCfg.borderFlags = BorderNone;
 		m->isActive = false;
 		m->statusString = L"None";
-		ApplyBackdropToWindow(m->skin, m, offCfg, true, L"Bang:Disable");
+		ApplyBackdropToWindow(m->skin, m, offCfg, true);
 	}
 	else if (EqualsIgnoreCase(cmd, L"TOGGLE") || EqualsIgnoreCase(cmd, L"TOGGLEBLUR"))
 	{
@@ -1453,7 +1237,7 @@ EXTERN_C void ExecuteBang(void* data, LPCWSTR args)
 		{
 			cfg.effectiveType = BackdropType::None;
 		}
-		ApplyBackdropToWindow(m->skin, m, cfg, true, L"Bang:Refresh");
+		ApplyBackdropToWindow(m->skin, m, cfg, true);
 	}
 }
 
@@ -1463,37 +1247,30 @@ EXTERN_C void Finalize(void* data)
 	if (m)
 	{
 		HWND hwnd = m->skin;
-		// Always remove this measure's own subclass ID so no hook is ever orphaned
-		RemoveMeasureSubclass(hwnd, m);
-
-		bool isCurrentOwner = false;
+		bool shouldCleanupWindow = false;
 		{
 			std::lock_guard<std::mutex> lock(g_windowMutex);
 			auto it = g_windowStates.find(hwnd);
+			// Only clear the window if a newer measure (e.g., during !Refresh) hasn't claimed it
 			if (it != g_windowStates.end() && it->second.owner == m)
 			{
-				isCurrentOwner = true;
+				shouldCleanupWindow = true;
 			}
 		}
 
-		if (isCurrentOwner && hwnd && IsWindow(hwnd))
+		if (shouldCleanupWindow && hwnd && IsWindow(hwnd))
 		{
-			LogDebug(m, L"GlassBackdrop [Finalize]: Clearing HWND 0x%p (owner match).", hwnd);
 			BackdropConfig offCfg{};
 			offCfg.effectiveType = BackdropType::None;
-			offCfg.debugLog = m->config.debugLog;
-			ApplyBackdropToWindow(hwnd, m, offCfg, false, L"Finalize");
+			ApplyBackdropToWindow(hwnd, m, offCfg, false);
 
 			std::lock_guard<std::mutex> lock(g_windowMutex);
 			auto it = g_windowStates.find(hwnd);
 			if (it != g_windowStates.end() && it->second.owner == m)
 			{
+				RemoveSubclassIfInstalled(hwnd, it->second);
 				g_windowStates.erase(it);
 			}
-		}
-		else
-		{
-			LogDebug(m, L"GlassBackdrop [Finalize]: Skipping HWND clear (reclaimed by newer measure).");
 		}
 
 		delete m;

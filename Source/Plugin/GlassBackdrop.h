@@ -49,18 +49,17 @@ namespace GlassBackdrop
 		uint32_t accentColorAbgr = 0x01000000; // Straight AABBGGRR for WCA
 		CornerPreference cornerPreference = CornerPreference::Default;
 		bool cornerExplicit = false;
-		int cornerRadius = 0;                  // Logical px (0 = no custom HRGN)
+		int cornerRadius = 32;                 // Logical px (0 = no custom HRGN)
 		bool dpiScale = true;
 		uint32_t borderColor = 0xFFFFFFFF;     // DWMWA_COLOR_DEFAULT (0xFFFFFFFF) or DWMWA_COLOR_NONE (0xFFFFFFFE) or 0x00BBGGRR
 		bool borderColorExplicit = false;
 		int darkMode = -1;                     // -1 = untouched, 0 = light, 1 = dark
 		bool enabled = true;
-		bool debugLog = false;                 // DebugLog=1 emits Rainmeter Log diagnostics
+		bool debugLog = false;
 	};
 
 	struct Measure
 	{
-		void* rm = nullptr;
 		HWND skin = nullptr;
 		BackdropConfig config{};
 		bool isActive = false;
