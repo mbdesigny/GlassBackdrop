@@ -278,6 +278,23 @@ namespace
 	std::mutex g_windowMutex;
 	std::unordered_map<HWND, WindowState> g_windowStates;
 
+	bool ShouldUseCustomRgn(const BackdropConfig& cfg)
+	{
+		if (cfg.effectiveType == BackdropType::None || cfg.cornerRadius <= 0)
+		{
+			return false;
+		}
+		if (cfg.clipMode == ClipMode::Region)
+		{
+			return true;
+		}
+		if (cfg.clipMode == ClipMode::Auto)
+		{
+			return cfg.cornerRadius > 8;
+		}
+		return false;
+	}
+
 	void ApplyWindowCornerRgn(HWND hwnd, int width, int height, const BackdropConfig& cfg, bool& hasCustomRgn)
 	{
 		if (!hwnd || !IsWindow(hwnd))
@@ -285,7 +302,7 @@ namespace
 			return;
 		}
 
-		if (cfg.clipMode == ClipMode::Region && cfg.effectiveType != BackdropType::None && cfg.cornerRadius > 0 && width > 0 && height > 0)
+		if (ShouldUseCustomRgn(cfg) && width > 0 && height > 0)
 		{
 			UINT dpi = GetWindowDpiSafe(hwnd);
 			double scale = cfg.dpiScale ? (static_cast<double>(dpi) / 96.0) : 1.0;
@@ -295,8 +312,10 @@ namespace
 
 			if (scaledRadius > 0)
 			{
-				// +1 on right/bottom compensates for GDI CreateRoundRectRgn exclusive edge quirk
-				HRGN rgn = CreateRoundRectRgn(0, 0, width + 1, height + 1, scaledRadius * 2, scaledRadius * 2);
+				// Inset by 1px inside Meter=Shape's anti-aliased stroke so binary GDI HRGN never peeks out
+				int inset = (width > 2 && height > 2 && scaledRadius > 1) ? 1 : 0;
+				int rgnRadius = std::max(1, scaledRadius - inset);
+				HRGN rgn = CreateRoundRectRgn(inset, inset, width + 1 - inset, height + 1 - inset, rgnRadius * 2, rgnRadius * 2);
 				if (rgn)
 				{
 					if (SetWindowRgn(hwnd, rgn, TRUE) == 0)
@@ -616,12 +635,13 @@ namespace
 		// Windows 11 corner hygiene: suppress DWM 8px curve only when custom HRGN is active
 		if (IsBuildAtLeast(22000))
 		{
+			const bool useRgn = ShouldUseCustomRgn(cfg);
 			CornerPreference targetCorner = cfg.cornerPreference;
 			if (cfg.cornerRadius > 0 && !cfg.cornerExplicit)
 			{
-				targetCorner = (cfg.clipMode == ClipMode::Region)
-					? CornerPreference::None   // DWMWCP_DONOTROUND prevents double curve with HRGN
-					: CornerPreference::Round; // Smooth DWM rounding when GDI HRGN is off
+				targetCorner = useRgn
+					? CornerPreference::None   // DWMWCP_DONOTROUND prevents double curve & 8px shadow
+					: CornerPreference::Round; // Smooth DWM rounding when GDI HRGN is off (<= 8px)
 			}
 
 			if (targetCorner != CornerPreference::Default || snapshot.modifiedDwmCorner)
@@ -1023,14 +1043,18 @@ namespace
 		cfg.cornerRadius = std::max(0, ReadIntAlias(rm, L"CornerRadius", L"BackdropCornerRadius", 32));
 		cfg.dpiScale = (RmReadInt(rm, L"DpiScale", 1) != 0);
 
-		std::wstring clipStr = Trim(RmReadString(rm, L"ClipMode", L"None"));
+		std::wstring clipStr = Trim(RmReadString(rm, L"ClipMode", L"Auto"));
 		if (EqualsIgnoreCase(clipStr, L"REGION") || EqualsIgnoreCase(clipStr, L"RGN") || EqualsIgnoreCase(clipStr, L"CUSTOM"))
 		{
 			cfg.clipMode = ClipMode::Region;
 		}
-		else
+		else if (EqualsIgnoreCase(clipStr, L"NONE") || EqualsIgnoreCase(clipStr, L"OFF") || EqualsIgnoreCase(clipStr, L"DISABLED"))
 		{
 			cfg.clipMode = ClipMode::None;
+		}
+		else
+		{
+			cfg.clipMode = ClipMode::Auto;
 		}
 
 		// 6. Win11 BorderColor (Default | None | R,G,B | RRGGBB)
