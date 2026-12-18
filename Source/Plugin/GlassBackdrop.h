@@ -55,10 +55,12 @@ namespace GlassBackdrop
 		bool borderColorExplicit = false;
 		int darkMode = -1;                     // -1 = untouched, 0 = light, 1 = dark
 		bool enabled = true;
+		bool debugLog = false;                 // DebugLog=1 emits Rainmeter Log diagnostics
 	};
 
 	struct Measure
 	{
+		void* rm = nullptr;
 		HWND skin = nullptr;
 		BackdropConfig config{};
 		bool isActive = false;
