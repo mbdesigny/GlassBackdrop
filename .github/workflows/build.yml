@@ -29,12 +29,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
-      - name: Configure MSVC environment (${{ matrix.arch }})
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: ${{ matrix.arch }}
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v3
 
       - name: Build GlassBackdrop (Release | ${{ matrix.platform }})
         shell: cmd
@@ -48,7 +46,12 @@ jobs:
           if (-not (Test-Path $dll)) {
             throw "Expected output DLL not found at $dll"
           }
-          $exports = dumpbin /EXPORTS $dll | Out-String
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find "VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          if (-not $dumpbin) {
+            throw "dumpbin.exe not found"
+          }
+          $exports = & $dumpbin /EXPORTS $dll | Out-String
           Write-Host $exports
           foreach ($sym in @("Initialize", "Reload", "Update", "GetString", "ExecuteBang", "Finalize")) {
             if ($exports -notmatch "\b$sym\b") {
@@ -64,7 +67,7 @@ jobs:
           Copy-Item "Build/GlassBackdrop/Release/${{ matrix.out_arch }}/GlassBackdrop.dll" "dist/GlassBackdrop-${{ matrix.out_arch }}.dll"
 
       - name: Upload build artifact (${{ matrix.out_arch }})
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: GlassBackdrop-${{ matrix.out_arch }}
           path: dist/${{ matrix.out_arch }}/GlassBackdrop.dll
@@ -78,16 +81,16 @@ jobs:
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Download x64 artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: GlassBackdrop-x64
           path: bundle/x64
 
       - name: Download x86 artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: GlassBackdrop-x86
           path: bundle/x86
@@ -104,7 +107,7 @@ jobs:
           Compress-Archive -Path "bundle/*" -DestinationPath "GlassBackdrop-Rainmeter5-Win11.zip" -Force
 
       - name: Upload combined bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: GlassBackdrop-Bundle
           path: GlassBackdrop-Rainmeter5-Win11.zip
